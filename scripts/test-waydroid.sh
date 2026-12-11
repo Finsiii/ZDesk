@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+export NO_COLOR=1
+serial="${1:?Usage scripts/test-waydroid.sh Android-serial bridge-address [debug-apk]}"
+bridge="${2:?Provide the host-side Waydroid bridge address}"
+apk="${3:-clients/android/app/build/outputs/apk/debug/app-debug.apk}"
+package=com.zerobits.zdesk
+activity="$package/.MainActivity"
+adb=(adb -s "$serial")
+test "$("${adb[@]}" get-state)" = device
+read_ui() {
+    "${adb[@]}" shell uiautomator dump /sdcard/zdesk-test-view.xml >/dev/null
+    "${adb[@]}" exec-out cat /sdcard/zdesk-test-view.xml >"$fixture/view.xml"
+    "${adb[@]}" shell rm /sdcard/zdesk-test-view.xml
+}
+
+tap_ui() {
+    local x y
+    read_ui
+    read -r x y < <(python - "$fixture/view.xml" "$1" "$2" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1])
+node = next(node for node in root.iter("node") if node.get(sys.argv[2]) == sys.argv[3])
+x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+print((x1 + x2) // 2, (y1 + y2) // 2)
+PY
+    )
+    "${adb[@]}" shell input tap "$x" "$y"
+}
+
+mode="${ZDESK_WAYDROID_MODE:-lan}"
+case "$mode" in lan|direct|relay) ;; *) printf 'Invalid Waydroid mode\n' >&2; exit 2 ;; esac
+source scripts/lib/isolated-x11.sh
+if [[ "$mode" != lan ]]; then source scripts/lib/internet-waydroid.sh; fi
+fixture_start
+test_cleanup() {
+    "${adb[@]}" shell am force-stop "$package" >/dev/null 2>&1 || true
+    if [[ "$mode" != lan ]]; then internet_cleanup; fi
+    fixture_cleanup
+}
+trap test_cleanup EXIT
+
+"${adb[@]}" install -r "$apk"
+"${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CERTIFICATE" >/dev/null
+for _ in {1..50}; do
+    if "${adb[@]}" exec-out cat "/sdcard/Android/data/$package/files/zdesk-test-device.cert" >"$fixture/client.cert" 2>/dev/null &&
+        grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"; then break; fi
+    sleep 0.1
+done
+grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"
+"${adb[@]}" shell rm "/sdcard/Android/data/$package/files/zdesk-test-device.cert"
+if [[ "$mode" == lan ]]; then
+    fixture_serve "$bridge"
+    profile="$(cat "$fixture/host.cert")"
+else
+    fixture_internet "$bridge" "${serial%:*}" "$mode"
+    profile="$(cat "$fixture/client.json")"
+fi
+if [[ "${ZDESK_WAYDROID_RECONNECT:-0}" == 1 && "$mode" == lan ]]; then
+    printf 'Reconnect testing requires direct or relay mode\n' >&2
+    exit 2
+fi
+for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
+    "${adb[@]}" shell "am start -S -W -n '$activity' -a '$package.DEBUG_CONNECT' --es address '$fixture_address' --es hostCertificate '$profile'"
+    pid="$("${adb[@]}" shell pidof "$package" | tr -d '\r')"
+    for _ in {1..100}; do
+        "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
+        if grep -q 'Surface rendering' "$fixture/android.log"; then break; fi
+        if grep -Eq 'Session state=failed|FATAL EXCEPTION' "$fixture/android.log"; then break; fi
+        sleep 0.15
+    done
+    if ! grep -q 'Surface rendering' "$fixture/android.log"; then
+        cat "$fixture/android.log" "$fixture/host.log"
+        exit 1
+    fi
+    if [[ "$mode" != lan ]]; then
+        grep -q "Session state=connected.*path=$mode" "$fixture/android.log"
+    fi
+    if [[ -n "${ZDESK_TEST_AUDIO_SOURCE:-}" ]]; then
+        for _ in {1..80}; do
+            "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
+            if grep -q 'Audio playback started' "$fixture/android.log"; then break; fi
+            sleep 0.1
+        done
+        grep 'Audio playback started' "$fixture/android.log"
+        grep 'System audio running' "$fixture/host.log"
+    fi
+    if [[ "${ZDESK_WAYDROID_RECONNECT:-0}" == 1 ]]; then
+        kill "$internet_signal"
+        wait "$internet_signal" || true
+        internet_broker "$fixture_address"
+        for _ in {1..120}; do
+            "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
+            if grep -q "Session state=connected.*path=$mode.*generation=2" "$fixture/android.log" &&
+                (( $(grep -c 'Surface rendering' "$fixture/android.log") >= 2 )); then break; fi
+            sleep 0.25
+        done
+        grep -q 'Session state=reconnecting' "$fixture/android.log"
+        grep -q "Session state=connected.*path=$mode.*generation=2" "$fixture/android.log"
+        (( $(grep -c 'Surface rendering' "$fixture/android.log") >= 2 ))
+        printf 'Waydroid reconnected and rendered a fresh session after rendezvous loss\n'
+    fi
+    tap_ui content-desc "Remote desktop"
+    "${adb[@]}" shell input keyevent KEYCODE_Z KEYCODE_ENTER
+    for _ in {1..50}; do
+        if [[ -f "$fixture/received" ]] && grep -qx z "$fixture/received"; then break; fi
+        sleep 0.1
+    done
+    grep -qx z "$fixture/received"
+    pointer_x="$(xdotool getmouselocation --shell | sed -n 's/^X=//p')"
+    [[ "$pointer_x" =~ ^[0-9]+$ ]]
+    (( pointer_x >= fixture_width * 49 / 100 && pointer_x <= fixture_width * 51 / 100 ))
+    if [[ "${ZDESK_TEST_DOCTOR:-0}" == 1 ]]; then
+        tap_ui text Options
+        tap_ui text 'Connection Doctor'
+        read_ui
+        grep -q 'Encoder · x264enc' "$fixture/view.xml"
+        grep -qi "Profile · ${ZDESK_TEST_PROFILE:-fixed}" "$fixture/view.xml"
+        if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+            mkdir -p "$ZDESK_TEST_ARTIFACTS"
+            "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-doctor.png"
+        fi
+        "${adb[@]}" shell input keyevent KEYCODE_BACK
+        printf 'Waydroid Connection Doctor displayed the authenticated host encoder and profile\n'
+    fi
+    if [[ "${ZDESK_WAYDROID_ROTATE:-0}" = 1 ]]; then
+        for orientation in true false; do
+            "${adb[@]}" shell am start -W --activity-single-top -n "$activity" \
+                -a "$package.DEBUG_ORIENTATION" --ez landscape "$orientation" >/dev/null
+            if [[ "$orientation" = true ]]; then expected=2; else expected=1; fi
+            for _ in {1..40}; do
+                "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
+                if grep -q "Configuration orientation=$expected activeSession=true" "$fixture/android.log"; then break; fi
+                sleep 0.1
+            done
+            grep "Configuration orientation=$expected activeSession=true" "$fixture/android.log"
+        done
+    fi
+    if [[ "${ZDESK_TEST_FULLSCREEN:-0}" == 1 ]]; then
+        tap_ui text Options
+        tap_ui text 'Full screen'
+        read_ui
+        grep -q 'content-desc="Remote desktop"' "$fixture/view.xml"
+        ! grep -q 'text="Disconnect"' "$fixture/view.xml"
+        if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+            mkdir -p "$ZDESK_TEST_ARTIFACTS"
+            "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-fullscreen.png"
+        fi
+        "${adb[@]}" shell input keyevent KEYCODE_BACK
+        read_ui
+        grep -q 'text="Disconnect"' "$fixture/view.xml"
+        grep -q 'content-desc="Remote desktop"' "$fixture/view.xml"
+        kill -0 "$fixture_host"
+        printf 'Waydroid entered and exited full screen without disconnecting\n'
+    fi
+    if [[ -n "${ZDESK_WAYDROID_HOLD_SECONDS:-}" ]]; then
+        sleep "$ZDESK_WAYDROID_HOLD_SECONDS"
+        "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
+        ! grep -q 'FATAL EXCEPTION' "$fixture/android.log"
+    fi
+    if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+        mkdir -p "$ZDESK_TEST_ARTIFACTS"
+        "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-surface-$iteration.png"
+    fi
+    rm "$fixture/received"
+    released="$(grep -c 'session resources released' "$fixture/host.log" || true)"
+    "${adb[@]}" shell input keyevent KEYCODE_HOME
+    for _ in {1..50}; do
+        count="$(grep -c 'session resources released' "$fixture/host.log" || true)"
+        if (( count > released )); then break; fi
+        sleep 0.1
+    done
+    (( count > released ))
+    grep -E 'Session state=connected|Surface rendering' "$fixture/android.log"
+    printf 'Waydroid iteration %d delivered touch and keyboard input to Xvfb\n' "$((iteration + 1))"
+done
+grep -E 'capture running|session resources released' "$fixture/host.log"

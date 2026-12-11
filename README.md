@@ -1,0 +1,179 @@
+# ZDesk
+
+Native remote access for Linux. ZDesk is a ZeroBits project.
+
+This workspace supports LAN sessions and outbound rendezvous with STUN and TURN.
+Current build and runtime evidence are in [STATUS.md](STATUS.md).
+
+The native clients also support independently authorized Workspace sessions
+without screen capture. See [Phase 6 setup, runtime evidence and LAN demo](docs/phase6.md).
+
+## Linux host and test client
+
+Build with Rust, a C toolchain, pkg-config and GStreamer development libraries.
+
+```sh
+cargo build --locked --workspace
+cargo test --locked --workspace
+target/debug/zdesk-host probe
+```
+
+Install the runtime plugins for your session and encoder. On Arch the software
+X11 path needs GStreamer Base, Good and Ugly plugins and the video parser from
+the Bad plugins. The test decoder additionally requires the Libav plugin and
+the automated fixture uses Xvfb, xauth, xterm and xdotool. A host configured for
+Wayland needs the ScreenCast portal and PipeWire. Wayland input additionally
+requires a compositor with the RemoteDesktop portal.
+
+Generate device identities. Exchange and verify only the two public certificates
+with the device owner on a trusted channel.
+
+```sh
+umask 077
+zdesk-host identity host.identity > host.cert
+zdesk-client identity client.identity > client.cert
+```
+
+Run the host as the graphical session user. Replace the example with a real
+private LAN address and an X display you are authorized to share. For Wayland,
+use `--wayland` and select the monitor in the portal when the paired client
+connects. Use `--viewer` for viewing permission, or `--controller` for view and
+control. The foreground host can be stopped locally with Ctrl+C.
+
+On Wayland, check `zdesk-host probe` before granting control. A portal with
+`keyboard_and_pointer_available: true` can request both devices in the local
+permission dialog. KDE KWin passed video and input tests with both native
+clients. Hyprland 0.56.2 supports view through ScreenCast and control through
+the optional ZDesk plugin. For a manually launched host, load the plugin and
+pass `--wayland --hyprland-input --controller client.cert`.
+[Compatibility and test evidence](STATUS.md).
+
+```sh
+zdesk-host serve --bind 192.168.1.10:47950 --identity host.identity \
+  --controller client.cert --x11-display :99
+zdesk-client test --address 192.168.1.10:47950 \
+  --identity client.identity --host-cert host.cert --frames 60
+```
+
+The example systemd user unit in `deployment/systemd` uses files under
+`~/.config/zdesk`. Put a numeric private bind address in `host.env` using
+`ZDESK_BIND=192.168.1.10:47950`. Run it from the authorized graphical login
+session. Stop the foreground host or user service before revoking a device.
+Remove its trusted certificate from the host configuration and restart the
+host to accept only the remaining devices.
+
+## Android
+
+The debug build requires JDK 17, Android SDK 36, NDK 27.0.12077973 and Rust
+targets `x86_64-linux-android` and `aarch64-linux-android`.
+
+```sh
+rustup target add x86_64-linux-android aarch64-linux-android
+scripts/build-android.sh
+adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Use **Share my certificate** to send the Android public certificate to the
+host owner. Import the host's verified public certificate in the app, enter
+its LAN address and connect.
+
+The Android platform decoder is MediaCodec with Surface output. The debug APK's
+Waydroid compatibility path uses OpenH264 with an Android native window.
+Waydroid software decoding is separate from physical hardware verification.
+
+For a local Waydroid demo, install the debug APK and run the launcher with the
+ADB serial and host-side Waydroid bridge address. It verifies the app's
+certificate, starts a Wayland host scoped to the bridge, and connects the app
+at 1920×1080, 30 FPS, with an 8 Mbps encoder target.
+
+```sh
+scripts/run-waydroid-desktop.sh WAYDROID_ADB_SERIAL HOST_BRIDGE_IP
+```
+
+Select a monitor in the system dialog. In ZDesk choose **Options → Full
+screen** to hide the controls and system bars, then use Android Back to
+return. Pass `controller` as the third argument on a desktop whose portal
+offers keyboard and pointer control. On systems with locally staged GStreamer
+plugins, set `ZDESK_TEST_SYSROOT` to that runtime directory.
+
+Hyprland 0.56.2 can opt into the ZDesk input plugin when its portal offers
+ScreenCast only. Build with headers that match the running compositor, load
+the plugin in the graphical session, then opt into it for the controller:
+
+```sh
+make -C integrations/hyprland
+hyprctl plugin load "$PWD/integrations/hyprland/zdesk-hyprland.so"
+ZDESK_HYPRLAND_INPUT=1 scripts/run-waydroid-desktop.sh WAYDROID_ADB_SERIAL HOST_BRIDGE_IP controller
+```
+
+Choose one whole monitor in the ScreenCast dialog. For mirrored displays,
+select the source monitor. Input ends when the desktop locks, the selected
+monitor changes geometry, or the session ends.
+Run `hyprctl dispatch zdesk-stop` to stop input locally. The plugin is built
+for the exact Hyprland ABI and is loaded explicitly for the current login.
+Normal RemoteDesktop portal control remains available on compatible desktops.
+
+## Isolated tests
+
+```sh
+scripts/test-linux-lan.sh
+ZDESK_TEST_ITERATIONS=10 ZDESK_TEST_FRAMES=180 scripts/test-linux-lan.sh
+ZDESK_TEST_ENCODER=nvenc scripts/test-linux-lan.sh
+scripts/test-netem.sh
+scripts/test-input-release.sh
+scripts/test-wayland-lan.sh
+scripts/test-waydroid.sh WAYDROID_ADB_SERIAL HOST_BRIDGE_IP
+```
+
+The tests use a separate X server and Xauthority file. The network impairment
+test uses an isolated user and network namespace with configured subordinate IDs.
+The Waydroid test listens on the explicit bridge address and authorizes only the
+installed test app certificate. See [architecture](docs/architecture.md) and
+[threat model](docs/threat-model.md). Run `scripts/benchmark-lan.sh` for
+connection and first-frame percentiles. The optional Wine test runs the Windows
+transport binary on Linux with `scripts/test-windows-wine.sh`.
+
+## Internet connectivity
+
+See [Phase 4 deployment and tests](docs/phase4.md) for outbound rendezvous,
+connection profiles, STUN, Coturn, and device revocation. Run the integration
+fixtures on a private network. The regular LAN certificate workflow remains
+available in both clients.
+
+Resource-aware streaming measurements and current phase acceptance details are
+in [Phase 5](docs/phase5.md) and [STATUS.md](STATUS.md).
+
+## Desktop clients
+
+Desktop clients share the Rust session core and Qt 6/QML interface. Install Qt
+6.5 or later with Quick Widgets and Quick Controls, plus GStreamer 1.22 or later
+with app, video and H.264 parser support.
+
+On Linux, install a GStreamer H.264 decoder and the X11 video sink. The app
+uses X11 or XWayland for video embedding. Use these commands from the repository
+root.
+
+```sh
+cargo build --locked -p zdesk-client --lib
+cmake -S clients/desktop -B target/desktop -G Ninja \
+  -DZDESK_CORE_LIBRARY="$PWD/target/debug/libzdesk_client.so"
+cmake --build target/desktop
+target/desktop/zdesk-desktop
+```
+
+On Windows, use MinGW with Qt, GStreamer and the Rust GNU target from the same
+architecture. With the Qt and GStreamer installations visible to CMake and
+pkg-config, run the following in a MinGW shell.
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --locked -p zdesk-client --lib --target x86_64-pc-windows-gnu
+cmake -S clients/desktop -B target/desktop-windows -G Ninja \
+  -DZDESK_CORE_LIBRARY="$PWD/target/x86_64-pc-windows-gnu/debug/zdesk_client.dll" \
+  -DZDESK_CORE_IMPLIB="$PWD/target/x86_64-pc-windows-gnu/debug/libzdesk_client.dll.a"
+cmake --build target/desktop-windows
+```
+
+The Windows pipeline uses the GStreamer D3D11 sink and prefers the D3D11 H.264
+decoder. It can use the Libav decoder when hardware decoding is unavailable.
+Run the executable with the Qt and GStreamer runtime directories on its path.

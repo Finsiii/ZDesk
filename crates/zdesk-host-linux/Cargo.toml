@@ -1,0 +1,33 @@
+[package]
+name = "zdesk-host-linux"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "zdesk-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ashpd = { version = "0.14.3", features = ["screencast", "remote_desktop"] }
+base64.workspace = true
+futures-util = "0.3"
+bytes.workspace = true
+clap.workspace = true
+gstreamer = "0.24"
+gstreamer-app = "0.24"
+libc = "0.2"
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["process"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+x11rb = { version = "0.13", features = ["xtest", "xfixes", "damage", "shm", "randr"] }
+zdesk-core.workspace = true
+webrtc.workspace = true
+rustix = { version = "1", features = ["fs", "process", "pty", "termios"] }
+gstreamer-video = "0.24"
+vt100 = "0.18.1"

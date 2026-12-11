@@ -1,0 +1,10 @@
+[Unit]
+Description=ZDesk Linux remote workspace host
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/zdesk-host serve --bind ${ZDESK_BIND} --identity %h/.config/zdesk/host.identity --controller %h/.config/zdesk/authorized.cert
+EnvironmentFile=%h/.config/zdesk/host.env
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=3s

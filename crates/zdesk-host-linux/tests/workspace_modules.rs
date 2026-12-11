@@ -1,0 +1,283 @@
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use serde_json::json;
+
+#[path = "../src/workspace/files.rs"]
+mod files;
+#[path = "../src/workspace/terminal.rs"]
+mod terminal;
+
+const ABC_HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "zdesk-workspace-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn file_request(
+    files: &mut files::Files,
+    op: &str,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    files.handle(op, request, || Ok(()))
+}
+
+#[test]
+fn revoked_upload_cannot_publish_at_the_commit_boundary() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut files = files::Files::new(Arc::new(files::FileRoot::open(&root.0)?));
+    file_request(
+        &mut files,
+        "upload_start",
+        &json!({"path":"transfer","size":3,"sha256":ABC_HASH}),
+    )?;
+    file_request(
+        &mut files,
+        "upload_chunk",
+        &json!({"offset":0,"data":"YWJj"}),
+    )?;
+    let checkpoints = AtomicUsize::new(0);
+    let result = files.handle("upload_finish", &json!({}), || {
+        anyhow::ensure!(checkpoints.fetch_add(1, Ordering::Relaxed) == 0, "revoked");
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&root.0)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn workspace_paths_reject_escape_symlinks_and_hard_links() -> Result<()> {
+    let fixture = TempDir::new()?;
+    let root = fixture.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(fixture.0.join("outside"), b"private")?;
+    fs::write(root.join("inside"), b"abc")?;
+    symlink(&fixture.0, root.join("dir-link"))?;
+    symlink(fixture.0.join("outside"), root.join("file-link"))?;
+    fs::hard_link(fixture.0.join("outside"), root.join("hard-link"))?;
+    let mut files = files::Files::new(Arc::new(files::FileRoot::open(&root)?));
+
+    let listing = file_request(&mut files, "list", &json!({"path":""}))?;
+    assert_eq!(
+        listing["entries"],
+        json!([{"name":"inside","directory":false,"size":3}])
+    );
+    for path in [
+        "../outside",
+        "/etc/passwd",
+        "dir-link/outside",
+        "file-link",
+        "hard-link",
+    ] {
+        assert!(file_request(&mut files, "download_start", &json!({"path":path})).is_err());
+    }
+    assert!(file_request(&mut files, "mkdir", &json!({"path":"dir-link/created"})).is_err());
+    assert!(!fixture.0.join("created").exists());
+    assert!(file_request(&mut files, "delete", &json!({"path":"file-link"})).is_err());
+    assert_eq!(fs::read(fixture.0.join("outside"))?, b"private");
+    Ok(())
+}
+
+#[test]
+fn workspace_upload_validates_integrity_and_never_overwrites() -> Result<()> {
+    let root = TempDir::new()?;
+    let new_files =
+        || Ok::<_, anyhow::Error>(files::Files::new(Arc::new(files::FileRoot::open(&root.0)?)));
+    let mut files = new_files()?;
+    let start = json!({"path":"transfer","size":3,"sha256":ABC_HASH});
+    let chunk = json!({"offset":0,"data":"YWJj"});
+    file_request(&mut files, "upload_start", &start)?;
+    file_request(
+        &mut files,
+        "upload_chunk",
+        &json!({"offset":0,"data":"eHl6"}),
+    )?;
+    assert!(file_request(&mut files, "upload_finish", &json!({})).is_err());
+    assert!(!root.0.join("transfer").exists());
+
+    file_request(&mut files, "upload_start", &start)?;
+    file_request(&mut files, "upload_chunk", &chunk)?;
+    fs::write(root.0.join("transfer"), b"existing")?;
+    assert!(file_request(&mut files, "upload_finish", &json!({})).is_err());
+    assert_eq!(fs::read(root.0.join("transfer"))?, b"existing");
+    fs::remove_file(root.0.join("transfer"))?;
+
+    file_request(&mut files, "upload_start", &start)?;
+    file_request(&mut files, "upload_chunk", &chunk)?;
+    drop(files);
+    assert_eq!(fs::read_dir(&root.0)?.count(), 0);
+
+    let mut files = new_files()?;
+    file_request(&mut files, "upload_start", &start)?;
+    file_request(&mut files, "upload_chunk", &chunk)?;
+    file_request(&mut files, "upload_finish", &json!({}))?;
+    let metadata = file_request(&mut files, "download_start", &json!({"path":"transfer"}))?;
+    assert_eq!(metadata, json!({"size":3,"sha256":ABC_HASH}));
+    let output = file_request(&mut files, "download_chunk", &json!({"offset":0}))?;
+    assert_eq!(output["data"], "YWJj");
+    assert_eq!(output["done"], true);
+    Ok(())
+}
+
+#[test]
+fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut terminal = terminal::Terminal::default();
+    terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
+    terminal.handle("terminal_resize", &json!({"rows":26,"cols":90}))?;
+    terminal.handle("terminal_send", &json!({"text":"PS1='ZDeskReady> '\n"}))?;
+    wait_for_prompt(&mut terminal)?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text":"stty size; printf '\\033[31mZDesk %s\\033[0m\\n' '☃'\n"}),
+    )?;
+    wait_for_view(&mut terminal, "26 90")?;
+    wait_for_view(&mut terminal, "ZDesk ☃")?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text":"printf 'hold%s\\n' ing; sleep 20\n"}),
+    )?;
+    wait_for_view(&mut terminal, "holding")?;
+    terminal.handle("terminal_send", &json!({"text":"\u{0003}"}))?;
+    wait_for_prompt(&mut terminal)?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text":"printf 'interrupt%sd\\n' e\n"}),
+    )?;
+    wait_for_view(&mut terminal, "interrupted")?;
+    terminal.handle("terminal_close", &json!({}))?;
+    assert_eq!(
+        terminal.handle("terminal_poll", &json!({}))?["active"],
+        false
+    );
+    Ok(())
+}
+
+fn wait_for_prompt(terminal: &mut terminal::Terminal) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let view = terminal.handle("terminal_poll", &json!({}))?;
+        if view["view"]
+            .as_str()
+            .is_some_and(|text| text.trim_end().ends_with("ZDeskReady>"))
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(Instant::now() < deadline, "terminal prompt did not return");
+        thread::park_timeout(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut terminal = terminal::Terminal::default();
+    terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text":"sleep 20 & printf 'pid=%s\\n' \"$!\"\n"}),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let pid = loop {
+        let view = terminal.handle("terminal_poll", &json!({}))?;
+        if let Some(pid) = view["view"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| line.strip_prefix("pid=")?.parse().ok())
+        {
+            break pid;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "No background job in the terminal view"
+        );
+        thread::park_timeout(Duration::from_millis(10));
+    };
+    let child = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty())?;
+    terminal.handle("terminal_close", &json!({}))?;
+    let stop = Instant::now() + Duration::from_secs(2);
+    let stat = format!("/proc/{pid}/stat");
+    loop {
+        if !fs::read_to_string(&stat).is_ok_and(|record| {
+            record
+                .rsplit_once(')')
+                .is_some_and(|(_, state)| !state.starts_with(" Z "))
+        }) {
+            break;
+        }
+        if Instant::now() >= stop {
+            let _ = pidfd_send_signal(&child, Signal::KILL);
+            anyhow::bail!("PTY disconnect left the session's background job running");
+        }
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_terminal_closes_before_the_interactive_prompt() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut terminal = terminal::Terminal::default();
+    for _ in 0..16 {
+        terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
+        let reply = terminal.handle("terminal_close", &json!({}))?;
+        assert_eq!(reply["active"], false);
+    }
+    Ok(())
+}
+
+fn wait_for_view(terminal: &mut terminal::Terminal, expected: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let view = terminal.handle("terminal_poll", &json!({}))?;
+        if view["view"]
+            .as_str()
+            .is_some_and(|text| text.contains(expected))
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "terminal view did not contain fixture output: {expected}"
+            ));
+        }
+        thread::park_timeout(Duration::from_millis(10));
+    }
+}

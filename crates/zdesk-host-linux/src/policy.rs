@@ -1,0 +1,220 @@
+use std::{fs, time::Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Profile {
+    Fixed,
+    Eco,
+    Balanced,
+    Performance,
+    Quality,
+    Custom,
+}
+
+impl Profile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Eco => "eco",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+            Self::Quality => "quality",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn quiet_fps(self) -> u16 {
+        match self {
+            Self::Fixed => u16::MAX,
+            Self::Eco => 3,
+            Self::Balanced | Self::Custom => 5,
+            Self::Quality => 6,
+            Self::Performance => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub fps: u16,
+    pub bitrate: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    cpu: f64,
+    memory: f64,
+}
+
+pub struct Policy {
+    ceiling: Budget,
+    pressure: Pressure,
+    level: u32,
+    high: u8,
+    low: u8,
+}
+
+impl Policy {
+    pub fn new(profile: Profile, fps: u16, bitrate: u32) -> Self {
+        let ceiling = match profile {
+            Profile::Eco => Budget {
+                fps: fps.min(24),
+                bitrate: (bitrate * 65 / 100).max(250),
+            },
+            Profile::Quality => Budget {
+                fps: fps.min(45),
+                bitrate,
+            },
+            _ => Budget { fps, bitrate },
+        };
+        Self {
+            ceiling,
+            pressure: Pressure::default(),
+            level: 0,
+            high: 0,
+            low: 0,
+        }
+    }
+
+    pub fn observe(&mut self, sample: Pressure) {
+        self.pressure.cpu = self.pressure.cpu * 0.65 + sample.cpu * 0.35;
+        self.pressure.memory = self.pressure.memory * 0.65 + sample.memory * 0.35;
+        if self.pressure.cpu >= 15.0 || self.pressure.memory >= 3.0 {
+            self.low = 0;
+            self.high += 1;
+            if self.high == 3 {
+                self.level = (self.level + 1).min(2);
+                self.high = 0;
+            }
+        } else if self.pressure.cpu <= 5.0 && self.pressure.memory <= 0.5 {
+            self.high = 0;
+            self.low += 1;
+            if self.low == 8 {
+                self.level = self.level.saturating_sub(1);
+                self.low = 0;
+            }
+        } else {
+            self.high = 0;
+            self.low = 0;
+        }
+    }
+
+    pub fn budget(&self) -> Budget {
+        let percent = [100, 75, 50][self.level as usize];
+        Budget {
+            fps: ((u32::from(self.ceiling.fps) * percent / 100) as u16).max(1),
+            bitrate: (self.ceiling.bitrate * percent / 100).max(250),
+        }
+    }
+}
+
+pub struct PressureMeter {
+    previous: Option<(Instant, u64, u64)>,
+}
+
+impl PressureMeter {
+    pub fn new() -> Self {
+        Self { previous: None }
+    }
+
+    pub fn sample(&mut self) -> Option<Pressure> {
+        let now = Instant::now();
+        let cpu = total("/proc/pressure/cpu", "some")?;
+        let memory = total("/proc/pressure/memory", "full").unwrap_or(0);
+        let (then, cpu_before, memory_before) = self.previous.replace((now, cpu, memory))?;
+        let elapsed = now.duration_since(then).as_secs_f64() * 1_000_000.0;
+        if elapsed <= 0.0 {
+            return None;
+        }
+        Some(Pressure {
+            cpu: 100.0 * cpu.saturating_sub(cpu_before) as f64 / elapsed,
+            memory: 100.0 * memory.saturating_sub(memory_before) as f64 / elapsed,
+        })
+    }
+}
+
+fn total(path: &str, kind: &str) -> Option<u64> {
+    let data = fs::read_to_string(path).ok()?;
+    data.lines()
+        .filter_map(|line| line.strip_prefix(kind)?.strip_prefix(' '))
+        .flat_map(str::split_ascii_whitespace)
+        .find_map(|field| field.strip_prefix("total=")?.parse().ok())
+}
+
+#[derive(Default)]
+pub struct Pacer {
+    fps: u16,
+    next: u64,
+    previous: u64,
+}
+
+impl Pacer {
+    pub fn admit(&mut self, now: u64, fps: u16) -> bool {
+        let period = 1_000_000_000 / u64::from(fps);
+        if self.fps != fps || now < self.previous {
+            let faster = fps > self.fps;
+            self.fps = fps;
+            self.next = if faster || now < self.previous {
+                now
+            } else {
+                self.previous + period
+            };
+        }
+        if now.saturating_add(200_000) < self.next {
+            return false;
+        }
+        self.next = self
+            .next
+            .saturating_add(period)
+            .max(now.saturating_add(period / 4));
+        self.previous = now;
+        true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sustained_pressure_reduces_budget_and_recovery_is_slower() {
+        let mut policy = Policy::new(Profile::Balanced, 60, 3000);
+        let initial = policy.budget();
+        policy.observe(Pressure {
+            cpu: 50.0,
+            memory: 0.0,
+        });
+        assert_eq!(policy.budget(), initial);
+        for _ in 0..6 {
+            policy.observe(Pressure {
+                cpu: 50.0,
+                memory: 0.0,
+            });
+        }
+        let throttled = policy.budget();
+        assert!(throttled.fps < initial.fps);
+        assert!(throttled.bitrate < initial.bitrate);
+        for _ in 0..3 {
+            policy.observe(Pressure {
+                cpu: 0.0,
+                memory: 0.0,
+            });
+        }
+        assert_eq!(policy.budget(), throttled);
+        for _ in 0..36 {
+            policy.observe(Pressure {
+                cpu: 0.0,
+                memory: 0.0,
+            });
+        }
+        assert_eq!(policy.budget(), initial);
+    }
+
+    #[test]
+    fn pacing_preserves_average_fps_on_a_different_source_cadence() {
+        let mut pacer = Pacer::default();
+        let frames = (0..300)
+            .filter(|index| pacer.admit(u64::from(*index as u32) * 1_000_000_000 / 60, 24))
+            .count();
+        assert!((119..=121).contains(&frames), "{frames}");
+        assert!(pacer.admit(5_000_000_000, 60));
+    }
+}

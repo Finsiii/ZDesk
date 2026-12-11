@@ -1,0 +1,10 @@
+AGENTS.md
+.codex
+MEMORY.md
+.env
+
+/target/
+/.local/
+/clients/android/.gradle/
+/clients/android/**/build/
+/clients/android/local.properties
