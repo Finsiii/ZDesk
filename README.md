@@ -117,10 +117,32 @@ Run `hyprctl dispatch zdesk-stop` to stop input locally. The plugin is built
 for the exact Hyprland ABI and is loaded explicitly for the current login.
 Normal RemoteDesktop portal control remains available on compatible desktops.
 
+## Headless application workspace
+
+`zdesk-headless` launches a Linux application in a fresh Xvfb display with its
+own Xauthority cookie and D-Bus session. It requires Python with `os.pidfd_open`,
+Linux 5.3 or newer, Xvfb, xauth, dbus-run-session, and the GStreamer x264 plugins.
+In a source checkout, put the built host on PATH before launching it.
+
+```sh
+PATH="$PWD/target/debug:$PATH" deployment/linux/zdesk-headless \
+  --bind 192.168.1.10:47950 --identity host.identity \
+  --controller client.cert --size 1280x720 -- xterm
+```
+
+Use an address owned by the host. The default listener is loopback. Repeat
+`--controller` or `--viewer` for each authorized client, and connect with the
+same host certificate workflow used for LAN. Closing the application or
+pressing Ctrl+C stops the workspace and removes the virtual display.
+Applications run with the launching user's permissions and can access that
+user's files. Use a separate unprivileged account when filesystem separation
+is required.
+
 ## Isolated tests
 
 ```sh
 scripts/test-linux-lan.sh
+scripts/test-headless.sh
 ZDESK_TEST_ITERATIONS=10 ZDESK_TEST_FRAMES=180 scripts/test-linux-lan.sh
 ZDESK_TEST_ENCODER=nvenc scripts/test-linux-lan.sh
 scripts/test-netem.sh
@@ -180,3 +202,33 @@ cmake --build target/desktop-windows
 The Windows pipeline uses the GStreamer D3D11 sink and prefers the D3D11 H.264
 decoder. It can use the Libav decoder when hardware decoding is unavailable.
 Run the executable with the Qt and GStreamer runtime directories on its path.
+
+## Portable Linux package
+
+Build on the Linux distribution you intend to run on. The archive includes
+the Rust host, Qt client, signaling binary, headless launcher, desktop entry,
+and systemd user unit. Install compatible Qt, GStreamer and runtime plugins
+on the destination machine.
+
+```sh
+cargo build --locked --workspace --release --lib --bins
+scripts/package-linux.sh
+```
+
+The script prints the archive path and writes a matching `.sha256` file.
+For a signed distribution, set `ZDESK_SIGNING_KEY` to a key in your GPG keyring
+before packaging. Verify the signed checksum with the expected signer’s
+public key before checking or extracting the archive.
+
+```sh
+gpg --verify "$archive.sha256.asc" "$archive.sha256"
+sha256sum --check "$archive.sha256"
+```
+
+Run these commands in the archive directory with `archive` set to its filename.
+Extract into an empty directory and start `bin/zdesk-desktop` or `bin/zdesk-host`.
+For desktop menu and user service integration, extract into `~/.local` after
+checking for existing files, keep `~/.local/bin` on PATH, and run
+`systemctl --user daemon-reload`. For removal, stop the service if installed
+and remove the paths listed in the archive. Device certificates and settings
+are stored separately from the installed binaries.

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+import argparse
+import os
+from pathlib import Path
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def options():
+    parser = argparse.ArgumentParser(
+        description="Serve an application on a dedicated X11 display.",
+        epilog="Put the application and its arguments after --.",
+    )
+    parser.add_argument("--bind", default="127.0.0.1:47950")
+    parser.add_argument("--identity", type=Path, required=True)
+    parser.add_argument("--controller", type=Path, action="append", default=[])
+    parser.add_argument("--viewer", type=Path, action="append", default=[])
+    parser.add_argument("--size", default="1280x720", help="stream and display size")
+    parser.add_argument("application", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.application[:1] == ["--"]:
+        args.application.pop(0)
+    if not args.application or not (args.controller or args.viewer):
+        parser.error("provide an application and at least one trusted certificate")
+    match = re.fullmatch(r"([0-9]{2,4})x([0-9]{2,4})", args.size)
+    if match is None:
+        parser.error("use a display size such as 1280x720")
+    args.width, args.height = map(int, match.groups())
+    if not (320 <= args.width <= 1920 and 240 <= args.height <= 1080
+            and args.width % 2 == 0 and args.height % 2 == 0):
+        parser.error("use even dimensions between 320x240 and 1920x1080")
+    for path in [args.identity, *args.controller, *args.viewer]:
+        if not path.is_file():
+            parser.error(f"file does not exist: {path}")
+    return args
+
+
+def stop(children):
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        for child in reversed(children):
+            try:
+                os.killpg(child.pid, number)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 2
+        for child in reversed(children):
+            try:
+                child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                if number == signal.SIGKILL:
+                    raise
+
+
+def register_cookie(authority, display, cookie):
+    subprocess.run(
+        ["xauth", "-q", "-f", authority],
+        input=f"add {display} MIT-MAGIC-COOKIE-1 {cookie}\n",
+        text=True, check=True, timeout=5,
+    )
+
+
+def start_display(env, args, children):
+    authority = env["XAUTHORITY"]
+    Path(authority).touch(mode=0o600)
+    cookie = secrets.token_hex(16)
+    register_cookie(authority, ":0", cookie)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as ready, selectors.DefaultSelector() as watch:
+        try:
+            children.append(subprocess.Popen(
+                ["Xvfb", "-displayfd", str(write_fd), "-auth", authority,
+                 "-nolisten", "tcp", "-noreset", "-screen", "0", f"{args.width}x{args.height}x24"],
+                pass_fds=(write_fd,), env=env, start_new_session=True,
+            ))
+        finally:
+            os.close(write_fd)
+        watch.register(ready, selectors.EVENT_READ)
+        value = ready.read(16).strip() if watch.select(timeout=10) else b""
+    if not value.isdigit():
+        raise RuntimeError("Xvfb did not allocate a display")
+    display = f":{value.decode('ascii')}"
+    register_cookie(authority, display, cookie)
+    return display
+
+
+def wait_for_exit(children):
+    with selectors.DefaultSelector() as watch:
+        descriptors = []
+        try:
+            for child in children:
+                descriptor = os.pidfd_open(child.pid)
+                descriptors.append(descriptor)
+                watch.register(descriptor, selectors.EVENT_READ, child)
+            result = watch.select()[0][0].data.wait()
+            return result if result >= 0 else 128 - result
+        finally:
+            for descriptor in descriptors:
+                os.close(descriptor)
+
+
+def run(args, host, directory):
+    env = os.environ.copy()
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS",
+                "DBUS_SESSION_BUS_PID", "SESSION_MANAGER", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"):
+        env.pop(key, None)
+    env.update(XAUTHORITY=directory + "/authority", XDG_RUNTIME_DIR=directory, XDG_SESSION_TYPE="x11")
+    children = []
+    try:
+        display = start_display(env, args, children)
+        env["DISPLAY"] = display
+        host_args = [host, "serve", "--bind", args.bind, "--identity", str(args.identity),
+                     "--x11-display", display, "--width", str(args.width), "--height", str(args.height),
+                     "--encoder", "software"]
+        for flag, paths in (("--controller", args.controller), ("--viewer", args.viewer)):
+            for path in paths:
+                host_args.extend((flag, str(path)))
+        print(f"ZDesk workspace display {display} ({args.width}x{args.height})", file=sys.stderr, flush=True)
+        children.append(subprocess.Popen(host_args, env=env, start_new_session=True))
+        children.append(subprocess.Popen(
+            ["dbus-run-session", "--", *args.application], env=env, start_new_session=True,
+        ))
+        return wait_for_exit(children)
+    finally:
+        # A second interrupt during cleanup must not leave the display or host running.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        stop(children)
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    args = options()
+    if os.geteuid() == 0:
+        raise RuntimeError("run the workspace as an unprivileged user")
+    sibling = Path(__file__).resolve().with_name("zdesk-host")
+    host = str(sibling) if os.access(sibling, os.X_OK) else shutil.which("zdesk-host")
+    if host is None:
+        raise RuntimeError("zdesk-host is required next to the launcher or on PATH")
+    for tool in ("Xvfb", "xauth", "dbus-run-session"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"{tool} is required")
+    signal.signal(signal.SIGTERM, interrupt)
+    with tempfile.TemporaryDirectory(prefix="zdesk-workspace-") as directory:
+        return run(args, host, directory)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"ZDesk workspace: {exc}")

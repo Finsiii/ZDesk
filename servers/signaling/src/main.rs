@@ -15,6 +15,7 @@ use zdesk_core::{
 };
 
 #[derive(Parser)]
+#[command(version)]
 struct Args {
     #[arg(long)]
     bind: SocketAddr,

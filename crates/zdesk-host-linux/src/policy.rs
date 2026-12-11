@@ -1,4 +1,4 @@
-use std::{fs, time::Instant};
+use std::{fs, path::Path, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Profile {
@@ -47,6 +47,7 @@ pub struct Pressure {
 
 pub struct Policy {
     ceiling: Budget,
+    save_battery: bool,
     pressure: Pressure,
     level: u32,
     high: u8,
@@ -68,6 +69,7 @@ impl Policy {
         };
         Self {
             ceiling,
+            save_battery: false,
             pressure: Pressure::default(),
             level: 0,
             high: 0,
@@ -98,13 +100,43 @@ impl Policy {
         }
     }
 
+    pub fn update_battery(&mut self, profile: Profile) {
+        self.save_battery = matches!(profile, Profile::Eco | Profile::Balanced)
+            && low_battery(Path::new("/sys/class/power_supply"), self.save_battery);
+    }
+
     pub fn budget(&self) -> Budget {
         let percent = [100, 75, 50][self.level as usize];
+        let ceiling = if self.save_battery {
+            Budget {
+                fps: self.ceiling.fps.min(20),
+                bitrate: self.ceiling.bitrate.min(2000),
+            }
+        } else {
+            self.ceiling
+        };
         Budget {
-            fps: ((u32::from(self.ceiling.fps) * percent / 100) as u16).max(1),
-            bitrate: (self.ceiling.bitrate * percent / 100).max(250),
+            fps: ((u32::from(ceiling.fps) * percent / 100) as u16).max(1),
+            bitrate: (ceiling.bitrate * percent / 100).max(250),
         }
     }
+}
+
+fn low_battery(supplies: &Path, already_saving: bool) -> bool {
+    let Ok(entries) = fs::read_dir(supplies) else {
+        return false;
+    };
+    let limit = if already_saving { 25 } else { 20 };
+    entries.take(64).flatten().any(|entry| {
+        let dir = entry.path();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+        read("type").is_some_and(|value| value.trim() == "Battery")
+            && read("present").is_none_or(|value| value.trim() != "0")
+            && read("status").is_some_and(|value| value.trim() == "Discharging")
+            && read("capacity")
+                .and_then(|value| value.trim().parse::<u8>().ok())
+                .is_some_and(|percent| percent <= limit)
+    })
 }
 
 pub struct PressureMeter {
@@ -173,6 +205,37 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_battery_budget_uses_distinct_entry_and_exit_thresholds() {
+        let root = tempfile::tempdir().unwrap();
+        let battery = root.path().join("BAT0");
+        fs::create_dir(&battery).unwrap();
+        fs::write(battery.join("type"), "Battery\n").unwrap();
+        fs::write(battery.join("status"), "Discharging\n").unwrap();
+        fs::write(battery.join("capacity"), "22\n").unwrap();
+        assert!(!low_battery(root.path(), false));
+        assert!(low_battery(root.path(), true));
+        fs::write(battery.join("capacity"), "20\n").unwrap();
+        let mut policy = Policy::new(Profile::Balanced, 60, 8000);
+        policy.save_battery = low_battery(root.path(), false);
+        assert_eq!(
+            policy.budget(),
+            Budget {
+                fps: 20,
+                bitrate: 2000
+            }
+        );
+        fs::write(battery.join("status"), "Charging\n").unwrap();
+        policy.save_battery = low_battery(root.path(), true);
+        assert_eq!(
+            policy.budget(),
+            Budget {
+                fps: 60,
+                bitrate: 8000
+            }
+        );
+    }
 
     #[test]
     fn sustained_pressure_reduces_budget_and_recovery_is_slower() {

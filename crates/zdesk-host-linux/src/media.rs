@@ -149,7 +149,8 @@ fn capture(
         Encoder::Software => &ENCODERS[2..],
     };
     let mut failures = Vec::new();
-    let policy = Policy::new(settings.profile, settings.format.fps, settings.bitrate);
+    let mut policy = Policy::new(settings.profile, settings.format.fps, settings.bitrate);
+    policy.update_battery(settings.profile);
     pacing.set_fps(policy.budget().fps);
     for &encoder in candidates {
         if sender.is_closed() {
@@ -327,30 +328,35 @@ impl RunningCapture {
         let mut last_keyframe_request = last_frame;
         let mut pressure = PressureMeter::new();
         let mut last_poll = last_frame;
+        let mut last_battery_poll = last_frame;
         let mut budget = policy.budget();
         while !sender.is_closed() {
             check_bus(&self.pipeline)?;
             if adaptive && last_poll.elapsed() >= Duration::from_secs(1) {
                 last_poll = Instant::now();
+                if last_battery_poll.elapsed() >= Duration::from_secs(5) {
+                    last_battery_poll = last_poll;
+                    policy.update_battery(settings.profile);
+                }
                 if let Some(sample) = pressure.sample() {
                     policy.observe(sample);
-                    let next = policy.budget();
-                    if next != budget {
-                        if mutable_bitrate && next.bitrate != budget.bitrate {
-                            self.encoder.set_property("bitrate", next.bitrate);
-                            status.budget.bitrate = next.bitrate;
-                        }
-                        pacing.set_fps(next.fps);
-                        status.budget.fps = next.fps;
-                        publish.send_replace(Some(status));
-                        tracing::info!(
-                            fps = next.fps,
-                            requested_kbps = next.bitrate,
-                            applied_kbps = status.budget.bitrate,
-                            "updated streaming budget"
-                        );
-                        budget = next;
+                }
+                let next = policy.budget();
+                if next != budget {
+                    if mutable_bitrate && next.bitrate != budget.bitrate {
+                        self.encoder.set_property("bitrate", next.bitrate);
+                        status.budget.bitrate = next.bitrate;
                     }
+                    pacing.set_fps(next.fps);
+                    status.budget.fps = next.fps;
+                    publish.send_replace(Some(status));
+                    tracing::info!(
+                        fps = next.fps,
+                        requested_kbps = next.bitrate,
+                        applied_kbps = status.budget.bitrate,
+                        "updated streaming budget"
+                    );
+                    budget = next;
                 }
             }
             if last_keyframe_request.elapsed() >= Duration::from_millis(400)

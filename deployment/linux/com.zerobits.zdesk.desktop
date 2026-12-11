@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ZDesk
+Comment=Connect to an authorized Linux desktop or workspace
+Exec=zdesk-desktop
+TryExec=zdesk-desktop
+Terminal=false
+Categories=Network;RemoteAccess;

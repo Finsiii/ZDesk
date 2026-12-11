@@ -156,7 +156,7 @@ fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<(
     terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
     terminal.handle("terminal_resize", &json!({"rows":26,"cols":90}))?;
     terminal.handle("terminal_send", &json!({"text":"PS1='ZDeskReady> '\n"}))?;
-    wait_for_prompt(&mut terminal)?;
+    wait_for_prompt(&mut terminal, "set PS1")?;
     terminal.handle(
         "terminal_send",
         &json!({"text":"stty size; printf '\\033[31mZDesk %s\\033[0m\\n' '☃'\n"}),
@@ -165,11 +165,11 @@ fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<(
     wait_for_view(&mut terminal, "ZDesk ☃")?;
     terminal.handle(
         "terminal_send",
-        &json!({"text":"printf 'hold%s\\n' ing; sleep 20\n"}),
+        &json!({"text":"sh -c 'printf \"hold%s\\n\" ing; exec sleep 20'\n"}),
     )?;
     wait_for_view(&mut terminal, "holding")?;
     terminal.handle("terminal_send", &json!({"text":"\u{0003}"}))?;
-    wait_for_prompt(&mut terminal)?;
+    wait_for_prompt(&mut terminal, "after Ctrl+C")?;
     terminal.handle(
         "terminal_send",
         &json!({"text":"printf 'interrupt%sd\\n' e\n"}),
@@ -183,7 +183,7 @@ fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<(
     Ok(())
 }
 
-fn wait_for_prompt(terminal: &mut terminal::Terminal) -> Result<()> {
+fn wait_for_prompt(terminal: &mut terminal::Terminal, step: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let view = terminal.handle("terminal_poll", &json!({}))?;
@@ -193,7 +193,10 @@ fn wait_for_prompt(terminal: &mut terminal::Terminal) -> Result<()> {
         {
             return Ok(());
         }
-        anyhow::ensure!(Instant::now() < deadline, "terminal prompt did not return");
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "terminal prompt did not return {step}: {view}"
+        );
         thread::park_timeout(Duration::from_millis(10));
     }
 }

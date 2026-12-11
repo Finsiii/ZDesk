@@ -42,4 +42,10 @@ if(WIN32)
     add_custom_command(TARGET zdesk-desktop POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${ZDESK_CORE_LIBRARY}" "$<TARGET_FILE_DIR:zdesk-desktop>")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(GNUInstallDirs)
+    set_target_properties(zdesk-desktop PROPERTIES
+        INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/zdesk")
+    install(TARGETS zdesk-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "${ZDESK_CORE_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/zdesk")
 endif()
