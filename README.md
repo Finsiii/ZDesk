@@ -6,7 +6,8 @@ This workspace supports LAN sessions and outbound rendezvous with STUN and TURN.
 Current build and runtime evidence are in [STATUS.md](STATUS.md).
 
 The native clients also support independently authorized Workspace sessions
-without screen capture. See [Phase 6 setup, runtime evidence and LAN demo](docs/phase6.md).
+without screen capture. The workspace can expose metrics, files, terminal, and
+clipboard independently, with permissions set on the host.
 
 ## Linux host and test client
 
@@ -74,8 +75,11 @@ adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 Use **Share my certificate** to send the Android public certificate to the
-host owner. Import the host's verified public certificate in the app, enter
-its LAN address and connect.
+host owner. In **Devices → Add device**, enter the host address and paste its
+verified public certificate. Choose **Open desktop** or **Open workspace**.
+Once authentication succeeds, the device appears on the Devices screen.
+**Forget device** removes that local entry. To revoke the phone’s access,
+remove its certificate from the host allowlist.
 
 The Android platform decoder is MediaCodec with Surface output. The debug APK's
 Waydroid compatibility path uses OpenH264 with an Android native window.
@@ -122,26 +126,25 @@ ZDESK_TEST_ENCODER=nvenc scripts/test-linux-lan.sh
 scripts/test-netem.sh
 scripts/test-input-release.sh
 scripts/test-wayland-lan.sh
+ZDESK_TEST_PIPEWIRE_UNLINK=1 scripts/test-wayland-lan.sh
 scripts/test-waydroid.sh WAYDROID_ADB_SERIAL HOST_BRIDGE_IP
 ```
 
-The tests use a separate X server and Xauthority file. The network impairment
+The X11 tests use a separate X server and Xauthority file. The Wayland test
+starts a headless Sway and a private PipeWire instance. The optional unlink test
+requires `jq` and the PipeWire command-line tools. The network impairment
 test uses an isolated user and network namespace with configured subordinate IDs.
 The Waydroid test listens on the explicit bridge address and authorizes only the
-installed test app certificate. See [architecture](docs/architecture.md) and
-[threat model](docs/threat-model.md). Run `scripts/benchmark-lan.sh` for
+installed test app certificate. Run `scripts/benchmark-lan.sh` for
 connection and first-frame percentiles. The optional Wine test runs the Windows
 transport binary on Linux with `scripts/test-windows-wine.sh`.
 
 ## Internet connectivity
 
-See [Phase 4 deployment and tests](docs/phase4.md) for outbound rendezvous,
-connection profiles, STUN, Coturn, and device revocation. Run the integration
-fixtures on a private network. The regular LAN certificate workflow remains
-available in both clients.
-
-Resource-aware streaming measurements and current phase acceptance details are
-in [Phase 5](docs/phase5.md) and [STATUS.md](STATUS.md).
+Outbound rendezvous supports direct connections and a Coturn fallback.
+`scripts/test-internet.sh direct` and `scripts/test-internet.sh relay` exercise
+those paths in an isolated network fixture. See [STATUS.md](STATUS.md) for
+verification results and current limitations.
 
 ## Desktop clients
 

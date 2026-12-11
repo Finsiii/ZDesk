@@ -225,6 +225,12 @@ for node in root.iter("node"):
         continue
     if window == "workspace" and package != "com.zerobits.zdesk":
         continue
+    if window == "picker_entry":
+        card = node
+        while card is not None and not card.get("resource-id", "").endswith("/item_root"):
+            card = parent.get(card)
+        if card is not None:
+            node = card
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
     if x2 > x1 and y2 > y1:
         print((x1 + x2) // 2, (y1 + y2) // 2)
@@ -260,6 +266,23 @@ PY
         fi
         if ! "$already_selected"; then
             wait_for_picker_item content-desc picker 'Show roots'
+            if dump_ui &&
+                ! grep -Fq "text=\"$storage_model\"" "$fixture/view.xml" &&
+                ! grep -Fq 'text="Internal storage"' "$fixture/view.xml"; then
+                local x start end
+                read -r x start end < <(python - "$fixture/view.xml" <<'PYUI'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+roots = next(node for node in ET.parse(sys.argv[1]).iter("node")
+             if node.get("resource-id", "").endswith("/roots_list"))
+left, top, right, bottom = map(int, re.findall(r"\d+", roots.attrib["bounds"]))
+print((left + right) // 2, (top + 4 * bottom) // 5, (4 * top + bottom) // 5)
+PYUI
+                )
+                "${adb[@]}" shell input swipe "$x" "$start" "$x" "$end" 280
+            fi
             wait_for_picker_item text picker_root "$storage_model" 'Internal storage'
             wait_for_picker_item text picker_entry Documents
             wait_for_picker_item text picker_entry "$guest_folder"
@@ -358,8 +381,11 @@ PY
     tap_label 'Terminal input'
     "${adb[@]}" shell input text "printf%sZDESK-WORKSPACE"
     "${adb[@]}" shell input keyevent KEYCODE_ENTER
-    dump_ui
-    grep -q 'ZDESK-WORKSPACE' "$fixture/view.xml"
+    if "${adb[@]}" shell dumpsys input_method | grep -F 'mInputShown=true' >/dev/null; then
+        "${adb[@]}" shell input keyevent KEYCODE_BACK
+    fi
+    wait_for_view 'ZDESK-WORKSPACE'
+
     if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
         mkdir -p "$ZDESK_TEST_ARTIFACTS"
         "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-workspace-terminal.png"

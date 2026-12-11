@@ -23,6 +23,7 @@ use crate::{
     x11::{Monitor, MonitorWatch},
 };
 
+const PIPEWIRE_SOURCE: &str = "zdesk_portal_capture";
 const ENCODERS: &[&str] = &["vah264enc", "nvh264enc", "x264enc"];
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -80,14 +81,29 @@ pub fn spawn(source: Source, settings: Settings) -> Capture {
     let pacing_worker = Arc::clone(&pacing);
     let (publish, status) = watch::channel(None);
     let worker = tokio::task::spawn_blocking(move || {
-        if let Err(error) = capture(
-            &source,
-            settings,
-            &sender,
-            &requested,
-            pacing_worker,
-            &publish,
-        ) {
+        let run = || {
+            capture(
+                &source,
+                settings,
+                &sender,
+                &requested,
+                Arc::clone(&pacing_worker),
+                &publish,
+            )
+        };
+        let result = match run() {
+            Err(error)
+                if error.is::<PipeWireLinkLost>()
+                    && matches!(&source, Source::PipeWire(_))
+                    && !sender.is_closed() =>
+            {
+                tracing::warn!(%error, "reopening the authorized PipeWire stream");
+                publish.send_replace(None);
+                run().context("could not restore the authorized PipeWire stream")
+            }
+            other => other,
+        };
+        if let Err(error) = result {
             let _ = sender.blocking_send(Err(error));
         }
     });
@@ -149,9 +165,10 @@ fn capture(
         let (source, _remote) = match source {
             Source::X11 { display, monitor } => (x11_source(display, monitor.as_ref()), None),
             Source::PipeWire(stream) => {
-                let (launch, fd) = tokio::runtime::Handle::current().block_on(
-                    tokio::time::timeout(Duration::from_secs(3), stream.connect()),
-                )??;
+                let (launch, fd) = tokio::runtime::Handle::current().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), stream.connect(PIPEWIRE_SOURCE))
+                        .await
+                })??;
                 (launch, Some(fd))
             }
         };
@@ -389,14 +406,62 @@ impl RunningCapture {
     }
 }
 
+#[derive(Debug)]
+struct PipeWireLinkLost;
+
+impl std::fmt::Display for PipeWireLinkLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PipeWire disconnected the authorized capture source")
+    }
+}
+
+impl std::error::Error for PipeWireLinkLost {}
+
+fn bus_error(error: &gst::message::Error) -> anyhow::Error {
+    let cause = error.error();
+    let source = error.src().map(|object| object.name());
+    if source.as_deref() == Some(PIPEWIRE_SOURCE) && cause.matches(gst::ResourceError::NotFound) {
+        return PipeWireLinkLost.into();
+    }
+    anyhow!("{cause}").context(format!(
+        "capture element {}",
+        source.as_deref().unwrap_or("unknown")
+    ))
+}
+
 fn check_bus(pipeline: &Pipeline) -> Result<()> {
     let bus = pipeline.0.bus().context("missing capture bus")?;
     while let Some(message) = bus.pop() {
         match message.view() {
-            gst::MessageView::Error(error) => bail!("{}", error.error()),
+            gst::MessageView::Error(error) => return Err(bus_error(error)),
             gst::MessageView::Eos(_) => bail!("capture source ended"),
             _ => {}
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_lost_portal_source_links_allow_recovery() {
+        gst::init().unwrap();
+        let source = gst::Pipeline::with_name(PIPEWIRE_SOURCE);
+        let encoder = gst::Pipeline::with_name("encoder");
+        for (origin, code, recoverable) in [
+            (&source, gst::ResourceError::NotFound, true),
+            (&source, gst::ResourceError::Busy, false),
+            (&encoder, gst::ResourceError::NotFound, false),
+        ] {
+            let message = gst::message::Error::builder(code, "fixture failure")
+                .src(origin)
+                .build();
+            let gst::MessageView::Error(error) = message.view() else {
+                panic!("expected an error message");
+            };
+            assert_eq!(bus_error(error).is::<PipeWireLinkLost>(), recoverable);
+        }
+    }
 }

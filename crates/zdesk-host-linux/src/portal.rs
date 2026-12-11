@@ -96,7 +96,7 @@ pub struct PipeWireStream {
 }
 
 impl PipeWireStream {
-    pub async fn connect(&self) -> Result<(String, OwnedFd)> {
+    pub async fn connect(&self, source_name: &str) -> Result<(String, OwnedFd)> {
         let fd = match &self.grant {
             Grant::View(session) => {
                 self.screencast
@@ -114,7 +114,7 @@ impl PipeWireStream {
             None => format!("path={}", self.stream.pipe_wire_node_id()),
         };
         let pipeline = format!(
-            "pipewiresrc fd={} {target} client-name=ZDesk keepalive-time=1000 on-disconnect=error ! videorate drop-only=true",
+            "pipewiresrc name={source_name} fd={} {target} client-name=ZDesk keepalive-time=1000 on-disconnect=error ! videorate drop-only=true",
             fd.as_raw_fd()
         );
         Ok((pipeline, fd))

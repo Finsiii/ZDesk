@@ -78,10 +78,44 @@ for _ in {1..90}; do
     sleep 0.1
 done
 : "${address:?Wayland test listener missing}"
+duration=(--frames "${ZDESK_TEST_FRAMES:-60}")
+if [[ "${ZDESK_TEST_PIPEWIRE_UNLINK:-0}" == 1 ]]; then
+    duration=(--seconds 12)
+    (
+        for _ in {1..50}; do
+            if grep -q 'capture running' "$fixture/host.log"; then
+                link="$(timeout 2 pw-dump | jq -r '
+                    [.[] | select(.type == "PipeWire:Interface:Node" and
+                        (.info.props."application.name" == "ZDesk" or
+                         (.info.props."node.name" | strings | contains("ZDesk")))) | .id] as $nodes
+                    | first(.[] | select(.type == "PipeWire:Interface:Link" and
+                        (.info."input-node-id" as $node | $nodes | index($node))) | .id)
+                ')"
+                if [[ -n "$link" ]]; then
+                    pw-cli destroy "$link"
+                    exit 0
+                fi
+            fi
+            sleep .15
+        done
+        printf 'No ZDesk capture link found in the isolated PipeWire instance\n' >&2
+        exit 1
+    ) &
+    pids+=("$!")
+fi
 if ! target/debug/zdesk-client test --address "$address" --identity "$fixture/client.key" --host-cert "$fixture/host.cert" \
-    --frames "${ZDESK_TEST_FRAMES:-60}" --h264 "$fixture/desktop.h264" >"$fixture/received.log"; then
+    "${duration[@]}" --h264 "$fixture/desktop.h264" >"$fixture/received.log"; then
     for log in "$fixture"/*.log; do tail -50 "$log"; done
     exit 1
+fi
+if [[ "${ZDESK_TEST_PIPEWIRE_UNLINK:-0}" == 1 ]]; then
+    wait "${pids[-1]}"
+    unset 'pids[-1]'
+    grep 'reopening the authorized PipeWire stream' "$fixture/host.log"
+    test "$(grep -c 'capture running' "$fixture/host.log")" = 2
+    test "$(grep -c 'WebRTC session established' "$fixture/host.log")" = 1
+    frames="$(sed -nE 's/.* frames=([0-9]+).*/\1/p' "$fixture/received.log")"
+    (( frames >= 5 ))
 fi
 grep 'control=false' "$fixture/received.log"
 gst-launch-1.0 -q filesrc location="$fixture/desktop.h264" ! h264parse ! avdec_h264 ! fakesink

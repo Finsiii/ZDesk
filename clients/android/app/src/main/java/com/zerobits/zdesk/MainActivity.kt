@@ -14,6 +14,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
@@ -43,6 +45,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -60,7 +64,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -69,14 +72,23 @@ import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.delay
 import java.io.File
 
-private val zdeskColors = darkColorScheme(
-    primary = Color(0xFF88D9B7),
-    onPrimary = Color(0xFF102C22),
-    background = Color(0xFF161D1C),
-    surface = Color(0xFF161D1C),
-    surfaceVariant = Color(0xFF263330),
-    onSurface = Color(0xFFE3ECE9),
-    onSurfaceVariant = Color(0xFFADBFBA),
+private val darkColors = darkColorScheme(
+    primary = Color(0xFF7BE0BC),
+    onPrimary = Color(0xFF003829),
+    background = Color(0xFF101715),
+    surface = Color(0xFF101715),
+    surfaceContainer = Color(0xFF1C2723),
+    onSurface = Color(0xFFDFEAE4),
+    onSurfaceVariant = Color(0xFFB7C9BF),
+)
+private val lightColors = lightColorScheme(
+    primary = Color(0xFF006B52),
+    onPrimary = Color.White,
+    background = Color(0xFFF5FBF7),
+    surface = Color(0xFFF5FBF7),
+    surfaceContainer = Color(0xFFE7F1EC),
+    onSurface = Color(0xFF15251E),
+    onSurfaceVariant = Color(0xFF44574D),
 )
 
 class MainActivity : ComponentActivity() {
@@ -93,19 +105,26 @@ class MainActivity : ComponentActivity() {
     private var audioLevel by mutableStateOf(1f)
     private var audioMuted by mutableStateOf(false)
     private var audioFailed by mutableStateOf(false)
+    private var pointerSensitivity by mutableStateOf(1.25f)
     private var heldModifiers by mutableStateOf(setOf<Int>())
     private val decoder = SurfaceDecoder()
     private val audio = AudioPlayback()
     private val identityPath by lazy { File(noBackupFilesDir, "device.identity").absolutePath }
-    private val preferences by lazy { getSharedPreferences("devices", MODE_PRIVATE) }
+    private val deviceStore by lazy { DeviceStore(getSharedPreferences("devices", MODE_PRIVATE)) }
+    private var devices by mutableStateOf<List<HostDevice>>(emptyList())
+    private var pendingDevice: HostDevice? = null
+    private var attemptedDevice by mutableStateOf<HostDevice?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (!BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
+        devices = deviceStore.load()
+        pointerSensitivity = getPreferences(MODE_PRIVATE).getFloat("pointer_sensitivity", 1.25f)
+            .takeIf { it.isFinite() }?.coerceIn(0.5f, 2.5f) ?: 1.25f
         setContent {
-            MaterialTheme(colorScheme = zdeskColors) {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColors else lightColors) {
                 Surface(Modifier.fillMaxSize()) {
                     val session = handle
                     if (session > 0) {
@@ -139,6 +158,10 @@ class MainActivity : ComponentActivity() {
                                     codec = ""
                                 }
                                 details = next
+                                if (next.state == "connected") {
+                                    pendingDevice?.let { devices = deviceStore.remember(it) }
+                                    pendingDevice = null
+                                }
                                 val nextAudioGeneration = next.generation.takeIf {
                                     !workspaceMode && next.state == "connected" && next.audio
                                 }
@@ -185,7 +208,17 @@ class MainActivity : ComponentActivity() {
                             else SessionScreen(session)
                         }
                     } else {
-                        ConnectionScreen()
+                        DevicesScreen(
+                            devices, deviceStore.previousForm(), attemptedDevice, notice,
+                            lastReport.takeIf { it.isNotEmpty() }?.let { report -> { diagnosticReport = report } },
+                            connect = { device, workspace ->
+                                attemptedDevice = device
+                                pendingDevice = device
+                                connect(device.address, device.certificate, workspace)
+                            },
+                            share = ::shareIdentity,
+                            forget = { devices = deviceStore.forget(it) },
+                        )
                     }
                     diagnosticReport?.let { ConnectionDoctor(it) }
                 }
@@ -195,7 +228,7 @@ class MainActivity : ComponentActivity() {
             val address = intent.getStringExtra("address")
             val certificate = intent.getStringExtra("hostCertificate")
             if (address != null && certificate != null) {
-                connect(address, certificate, rememberDevice = false, workspace = intent.action == DEBUG_WORKSPACE)
+                connect(address, certificate, workspace = intent.action == DEBUG_WORKSPACE)
             }
         }
         if (BuildConfig.DEBUG && intent.action == DEBUG_CERTIFICATE) {
@@ -250,7 +283,7 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun connect(address: String, certificate: String, rememberDevice: Boolean, workspace: Boolean = false) {
+    private fun connect(address: String, certificate: String, workspace: Boolean) {
         if (handle != 0L) return
         try {
             notice = ""
@@ -262,9 +295,8 @@ class MainActivity : ComponentActivity() {
             workspaceMode = workspace
             handle = if (workspace) NativeCore.openWorkspace(identityPath, address.trim(), certificate.trim())
                      else NativeCore.open(identityPath, address.trim(), certificate.trim())
-            if (rememberDevice) preferences.edit().putString("address", address.trim())
-                .putString("certificate", certificate.trim()).apply()
         } catch (error: IllegalArgumentException) {
+            pendingDevice = null
             notice = error.localizedMessage ?: "Could not open session"
         }
     }
@@ -276,6 +308,7 @@ class MainActivity : ComponentActivity() {
             val snapshot = details.report(codec, rendered)
             lastReport = if (recovery.isBlank()) snapshot else "$snapshot\n\n$recovery"
         }
+        pendingDevice = null
         handle = 0
         desktopFullscreen = false
         workspaceMode = false
@@ -308,48 +341,6 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ConnectionScreen() {
-        var address by remember { mutableStateOf(preferences.getString("address", "").orEmpty()) }
-        var certificate by remember { mutableStateOf(preferences.getString("certificate", "").orEmpty()) }
-        Column(
-            Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Column(Modifier.widthIn(max = 480.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("ZDesk", style = MaterialTheme.typography.headlineMedium)
-                Text("Connect to an authorized Linux host.", color = zdeskColors.onSurfaceVariant)
-                OutlinedTextField(
-                    address, { address = it.take(100) }, label = { Text("Host or rendezvous address") },
-                    placeholder = { Text("192.168.1.10:47950") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                )
-                OutlinedTextField(
-                    certificate, { certificate = it.take(8192) }, label = { Text("Host certificate or connection profile") },
-                    minLines = 2, maxLines = 3, modifier = Modifier.fillMaxWidth(),
-                )
-                Text("Exchange public certificates with the host owner before connecting.",
-                    style = MaterialTheme.typography.bodySmall, color = zdeskColors.onSurfaceVariant)
-                if (notice.isNotBlank()) Text(notice, color = zdeskColors.error)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = { connect(address, certificate, rememberDevice = true) },
-                        enabled = address.isNotBlank() && certificate.isNotBlank(),
-                    ) { Text("Connect") }
-                    TextButton(
-                        onClick = { connect(address, certificate, rememberDevice = true, workspace = true) },
-                        enabled = address.isNotBlank() && certificate.isNotBlank(),
-                    ) { Text("Workspace") }
-                }
-                TextButton(onClick = ::shareIdentity) { Text("Share my certificate") }
-                if (lastReport.isNotEmpty()) {
-                    TextButton(onClick = { diagnosticReport = lastReport }) { Text("Connection Doctor") }
-                }
-            }
-        }
-    }
-
-    @Composable
     private fun SessionScreen(session: Long) {
         val description = details
         val path = when (description.connectionType) {
@@ -361,11 +352,12 @@ class MainActivity : ComponentActivity() {
         var keyboard by remember { mutableStateOf(false) }
         var controls by remember { mutableStateOf(false) }
         var volumeDialog by remember { mutableStateOf(false) }
+        var pointerDialog by remember { mutableStateOf(false) }
         var surface by remember { mutableStateOf<RemoteSurface?>(null) }
         val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
             if (!desktopFullscreen) Row(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
@@ -381,7 +373,7 @@ class MainActivity : ComponentActivity() {
                     if (description.width > 0) {
                         val size = "${description.width} × ${description.height}"
                         Text(if (codec.isBlank()) size else "$size · $rendered rendered",
-                            style = MaterialTheme.typography.bodySmall, color = zdeskColors.onSurfaceVariant)
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 if (description.state == "connected") {
@@ -402,9 +394,17 @@ class MainActivity : ComponentActivity() {
                                     onClick = { trackpad = !trackpad; send(RELEASE); controls = false })
                                 DropdownMenuItem(text = { Text(if (keyboard) "Hide keyboard" else "Show keyboard") },
                                     onClick = { keyboard = !keyboard; controls = false })
-                                DropdownMenuItem(text = { Text("Right click") }, onClick = {
-                                    send(RIGHT, 1); send(RIGHT, 0); controls = false
+                                DropdownMenuItem(text = { Text("Trackpad sensitivity") }, onClick = {
+                                    controls = false
+                                    pointerDialog = true
                                 })
+                                for ((label, button) in listOf("Right click" to RIGHT, "Middle click" to MIDDLE)) {
+                                    DropdownMenuItem(text = { Text(label) }, onClick = {
+                                        send(button, 1)
+                                        send(button, 0)
+                                        controls = false
+                                    })
+                                }
                             }
                             if (description.audio && !audioFailed) {
                                 DropdownMenuItem(text = { Text(if (audioMuted) "Unmute audio" else "Mute audio") },
@@ -459,18 +459,42 @@ class MainActivity : ComponentActivity() {
                         update = {
                             it.control = description.control
                             it.trackpad = trackpad
+                            it.sensitivity = pointerSensitivity
                         },
                     )
                 } else {
-                    if (description.state != "reconnecting") {
-                        Text("Authenticating device and establishing video", color = zdeskColors.onSurfaceVariant)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(20.dp)) {
+                        CircularProgressIndicator()
+                        Text(if (description.state == "reconnecting") "Restoring the session"
+                             else "Waiting for the host’s desktop",
+                             color = Color.White)
                     }
                 }
             }
-            if (!desktopFullscreen && description.control && (!landscape || keyboard)) {
-                ShortcutRow(trackpad, { trackpad = !trackpad; send(RELEASE) }, { keyboard = !keyboard })
+            if (!desktopFullscreen && description.control) {
+                ShortcutRow(trackpad, keyboard, { trackpad = !trackpad; send(RELEASE) }, { keyboard = !keyboard })
                 if (keyboard) KeyboardField()
             }
+        }
+        if (pointerDialog && description.control) {
+            val close = {
+                getPreferences(MODE_PRIVATE).edit().putFloat("pointer_sensitivity", pointerSensitivity).apply()
+                pointerDialog = false
+            }
+            AlertDialog(
+                onDismissRequest = close,
+                title = { Text("Trackpad sensitivity") },
+                text = {
+                    Column {
+                        Text("${(pointerSensitivity * 100).toInt()}%")
+                        Slider(value = pointerSensitivity, onValueChange = { pointerSensitivity = it },
+                            valueRange = 0.5f..2.5f, steps = 7)
+                    }
+                },
+                confirmButton = { TextButton(onClick = close) { Text("Done") } },
+            )
         }
         if (volumeDialog && description.audio && !audioFailed) {
             AlertDialog(
@@ -518,15 +542,19 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ShortcutRow(trackpad: Boolean, toggleMode: () -> Unit, toggleKeyboard: () -> Unit) {
+    private fun ShortcutRow(trackpad: Boolean, keyboard: Boolean, toggleMode: () -> Unit, toggleKeyboard: () -> Unit) {
         var functions by remember { mutableStateOf(false) }
         val keyPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
         Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
+                .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             TextButton(onClick = toggleMode, contentPadding = keyPadding) {
                 Text(if (trackpad) "Trackpad" else "Touch", maxLines = 1, softWrap = false)
+            }
+            TextButton(onClick = toggleKeyboard, contentPadding = keyPadding) {
+                Text(if (keyboard) "Hide keyboard" else "Keyboard", maxLines = 1, softWrap = false)
             }
             for ((label, key) in listOf("Ctrl" to 29, "Alt" to 56, "Shift" to 42, "Super" to 125)) {
                 TextButton(
@@ -536,7 +564,7 @@ class MainActivity : ComponentActivity() {
                         send(KEY, key, if (down) 1 else 0)
                     },
                     colors = ButtonDefaults.textButtonColors(
-                        contentColor = if (key in heldModifiers) zdeskColors.primary else zdeskColors.onSurfaceVariant,
+                        contentColor = if (key in heldModifiers) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     ),
                     contentPadding = keyPadding,
                 ) { Text(label, maxLines = 1, softWrap = false) }
@@ -544,7 +572,6 @@ class MainActivity : ComponentActivity() {
             TextButton(onClick = { functions = true }, contentPadding = keyPadding) { Text("Keys", maxLines = 1, softWrap = false) }
         }
         DropdownMenu(expanded = functions, onDismissRequest = { functions = false }) {
-            DropdownMenuItem(text = { Text("Keyboard") }, onClick = { functions = false; toggleKeyboard() })
             for ((label, key) in listOf("Esc" to 1, "Tab" to 15) +
                 (1..12).map { "F$it" to when (it) { 11 -> 87; 12 -> 88; else -> 58 + it } }) {
                 DropdownMenuItem(text = { Text(label) }, onClick = {

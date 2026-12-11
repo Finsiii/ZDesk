@@ -6,5 +6,6 @@ MEMORY.md
 /target/
 /.local/
 /clients/android/.gradle/
+/clients/android/.kotlin/
 /clients/android/**/build/
 /clients/android/local.properties

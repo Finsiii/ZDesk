@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -25,6 +28,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -63,13 +68,14 @@ private const val CLIPBOARD_BYTES = 2048
 internal fun WorkspaceScreen(
     handle: Long, details: ConnectionDetails, pickerActive: (Boolean) -> Unit, disconnect: () -> Unit,
 ) {
+    val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     Column(
-        Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 14.dp),
+        Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (!typing) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Workspace", style = MaterialTheme.typography.titleLarge)
+                Text("Workspace", style = MaterialTheme.typography.headlineSmall)
                 val route = when (details.connectionType) {
                     "lan" -> "LAN · No video"
                     "direct" -> "Direct · No video"
@@ -108,7 +114,7 @@ internal fun WorkspaceScreen(
                 clipboard.setPrimaryClip(clip)
             }
         }
-        Row(
+        if (!typing) Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -120,7 +126,7 @@ internal fun WorkspaceScreen(
         when (page) {
             WorkspacePage.Metrics -> MetricsPage(workspace.metrics)
             WorkspacePage.Files -> FilesPage(workspace, pickerActive, Modifier.weight(1f))
-            WorkspacePage.Terminal -> TerminalPage(workspace, Modifier.weight(1f))
+            WorkspacePage.Terminal -> TerminalPage(workspace, typing, Modifier.weight(1f))
             WorkspacePage.Clipboard -> ClipboardPage(workspace, clipboard)
         }
         if (workspace.error.isNotEmpty()) Text(workspace.error, color = MaterialTheme.colorScheme.error)
@@ -150,23 +156,32 @@ private fun MetricsPage(sample: JSONObject?) {
         Text("Waiting for a sample")
         return
     }
-    val cpu = if (sample.isNull("cpu_percent")) "Waiting for a second sample"
-              else "${format("%.1f", sample.optDouble("cpu_percent"))}%"
+    val cpu = sample.optDouble("cpu_percent").takeIf { it.isFinite() }
     val total = sample.optLong("memory_total_kib")
     val used = total - sample.optLong("memory_available_kib")
     val uptime = sample.optLong("uptime_seconds")
-    val metrics = listOf(
-        "CPU usage" to cpu,
-        "Memory used" to "${format("%.2f", used / 1048576.0)} of ${format("%.2f", total / 1048576.0)} GiB",
-        "Uptime" to "${uptime / 86400} days, ${uptime / 3600 % 24} hours, ${uptime / 60 % 60} minutes",
-        "1-minute load average" to format("%.2f", sample.optDouble("load_1")),
-    )
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for ((label, value) in metrics) {
-            Column {
-                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(value, style = MaterialTheme.typography.bodyLarge)
-            }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        MetricCard("CPU usage", cpu?.let { "${format("%.1f", it)}%" } ?: "Sampling…",
+            cpu?.let { (it / 100).toFloat() })
+        MetricCard("Memory used",
+            "${format("%.2f", used / 1048576.0)} of ${format("%.2f", total / 1048576.0)} GiB",
+            if (total > 0) used.toFloat() / total else null)
+        MetricCard("Uptime", "${uptime / 86400} days, ${uptime / 3600 % 24} hours, ${uptime / 60 % 60} minutes")
+        MetricCard("1-minute load average", format("%.2f", sample.optDouble("load_1")))
+    }
+}
+
+@Composable
+private fun MetricCard(label: String, value: String, fraction: Float? = null) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value, style = MaterialTheme.typography.titleMedium)
+            if (fraction != null) LinearProgressIndicator(
+                progress = { fraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
@@ -290,7 +305,7 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
 }
 
 @Composable
-private fun TerminalPage(workspace: WorkspaceState, modifier: Modifier) {
+private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: Modifier) {
     var input by remember(workspace.terminalActive) { mutableStateOf("") }
     val density = LocalDensity.current
     val columnPx = with(density) { 8.sp.toPx() }
@@ -300,7 +315,7 @@ private fun TerminalPage(workspace: WorkspaceState, modifier: Modifier) {
         if (workspace.request("terminal_send", JSONObject().put("text", text))) input = ""
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        TextButton(onClick = {
+        if (!typing) TextButton(onClick = {
             if (workspace.terminalActive) workspace.request("terminal_close")
             else workspace.openTerminal()
         }) { Text(if (workspace.terminalActive) "Close terminal" else "Open terminal") }
@@ -312,7 +327,7 @@ private fun TerminalPage(workspace: WorkspaceState, modifier: Modifier) {
                 fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, softWrap = false)
         }
         if (workspace.terminalActive) {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            if (!typing) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 for ((label, key) in listOf("Ctrl+C" to "\u0003", "Esc" to "\u001b", "Tab" to "\t")) {
                     TextButton(onClick = { send(key) }) { Text(label) }
                 }

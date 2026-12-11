@@ -158,7 +158,14 @@ for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
         printf 'Waydroid entered and exited full screen without disconnecting\n'
     fi
     if [[ -n "${ZDESK_WAYDROID_HOLD_SECONDS:-}" ]]; then
+        read_ui
+        before="$(sed -nE 's/.* · ([0-9]+) rendered".*/\1/p' "$fixture/view.xml")"
         sleep "$ZDESK_WAYDROID_HOLD_SECONDS"
+        read_ui
+        after="$(sed -nE 's/.* · ([0-9]+) rendered".*/\1/p' "$fixture/view.xml")"
+        [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]
+        (( after > before ))
+        printf 'Waydroid rendered %d more frames during the hold\n' "$((after - before))"
         "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
         ! grep -q 'FATAL EXCEPTION' "$fixture/android.log"
     fi
