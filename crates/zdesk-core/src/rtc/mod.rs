@@ -32,7 +32,7 @@ use webrtc::{
 
 use crate::protocol::MAX_DATA_BYTES;
 
-pub use client::ClientSession;
+pub use client::{AudioPacket, ClientSession};
 pub use host::HostSession;
 pub use internet::{ClientProfile, IceOptions, Internet, MAX_PROFILE_BYTES};
 pub use video::Frame;

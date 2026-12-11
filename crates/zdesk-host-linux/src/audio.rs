@@ -45,8 +45,34 @@ impl Source {
     }
 }
 
+pub(super) struct Packet {
+    pub(super) encoded: Bytes,
+    pub(super) slot: u64,
+}
+
+#[derive(Default)]
+struct CaptureClock {
+    previous_pts: Option<u64>,
+    slot: u64,
+    started: bool,
+}
+
+impl CaptureClock {
+    fn observe(&mut self, pts: Option<u64>) -> u64 {
+        if self.started {
+            let elapsed = pts
+                .zip(self.previous_pts)
+                .map_or(0, |(now, last)| now.saturating_sub(last));
+            self.slot += (elapsed.saturating_add(10_000_000) / 20_000_000).max(1);
+        }
+        self.started = true;
+        self.previous_pts = pts;
+        self.slot
+    }
+}
+
 pub(super) struct Capture {
-    pub(super) packets: mpsc::Receiver<Bytes>,
+    pub(super) packets: mpsc::Receiver<Packet>,
     pub(super) worker: JoinHandle<()>,
 }
 
@@ -60,7 +86,7 @@ impl Drop for Pipeline {
     }
 }
 
-fn run(source: &Source, output: &mpsc::Sender<Bytes>) -> Result<()> {
+fn run(source: &Source, output: &mpsc::Sender<Packet>) -> Result<()> {
     gst::init()?;
     if output.is_closed() {
         return Ok(());
@@ -90,6 +116,7 @@ fn run(source: &Source, output: &mpsc::Sender<Bytes>) -> Result<()> {
     let bus = pipeline.0.bus().context("Missing audio capture bus")?;
     pipeline.0.set_state(gst::State::Playing)?;
     let mut flowing = false;
+    let mut clock = CaptureClock::default();
     while !output.is_closed() {
         while let Some(message) = bus.pop() {
             match message.view() {
@@ -101,16 +128,19 @@ fn run(source: &Source, output: &mpsc::Sender<Bytes>) -> Result<()> {
         let Some(sample) = encoded.try_pull_sample(gst::ClockTime::from_mseconds(100)) else {
             continue;
         };
-        let mapped = sample
-            .buffer_owned()
-            .context("Missing audio packet")?
+        let buffer = sample.buffer_owned().context("Missing audio packet")?;
+        let slot = clock.observe(buffer.pts().map(gst::ClockTime::nseconds));
+        let mapped = buffer
             .into_mapped_buffer_readable()
             .map_err(|_| anyhow!("Could not map audio packet"))?;
         if !flowing {
             tracing::info!(encoder = "opusenc", "System audio running");
             flowing = true;
         }
-        let _ = output.try_send(Bytes::from_owner(mapped));
+        let _ = output.try_send(Packet {
+            encoded: Bytes::from_owner(mapped),
+            slot,
+        });
     }
     Ok(())
 }
@@ -118,6 +148,16 @@ fn run(source: &Source, output: &mpsc::Sender<Bytes>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_clock_counts_missing_slots_and_handles_reset() {
+        let mut clock = CaptureClock::default();
+        assert_eq!(clock.observe(Some(1_000_000)), 0);
+        assert_eq!(clock.observe(Some(21_500_000)), 1);
+        assert_eq!(clock.observe(Some(81_000_000)), 4);
+        assert_eq!(clock.observe(Some(2_000_000)), 5);
+        assert_eq!(clock.observe(None), 6);
+    }
 
     #[test]
     fn audio_source_requires_an_explicit_output_monitor() {

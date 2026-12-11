@@ -40,13 +40,19 @@ use super::{
     video::{Assembly, Reorder},
 };
 
+#[derive(Debug)]
+pub struct AudioPacket {
+    pub encoded: Bytes,
+    pub presentation_us: u64,
+}
+
 pub struct ClientSession {
     peer: Peer,
     signaling: Lease,
     channel: Arc<RTCDataChannel>,
     frames: mpsc::Receiver<Frame>,
     stats: watch::Receiver<Option<HostStats>>,
-    audio_packets: Option<mpsc::Receiver<Bytes>>,
+    audio_packets: Option<mpsc::Receiver<AudioPacket>>,
     pub format: VideoFormat,
     pub control: bool,
     pub audio: bool,
@@ -268,7 +274,7 @@ impl ClientSession {
         self.stats.clone()
     }
 
-    pub fn take_audio(&mut self) -> Option<mpsc::Receiver<Bytes>> {
+    pub fn take_audio(&mut self) -> Option<mpsc::Receiver<AudioPacket>> {
         self.audio_packets.take()
     }
 
@@ -322,8 +328,32 @@ impl ClientSession {
     }
 }
 
-async fn receive_audio(track: Arc<TrackRemote>, output: mpsc::Sender<Bytes>) {
-    let mut last_sequence = None;
+#[derive(Default)]
+struct AudioTimeline {
+    last: Option<(u16, u32)>,
+    ticks: u64,
+}
+
+impl AudioTimeline {
+    fn observe(&mut self, sequence: u16, timestamp: u32) -> Option<u64> {
+        if let Some((last_sequence, last_timestamp)) = self.last {
+            if !(1..=i16::MAX as u16).contains(&sequence.wrapping_sub(last_sequence)) {
+                return None;
+            }
+            let elapsed = timestamp.wrapping_sub(last_timestamp);
+            self.ticks += u64::from(if (1..=OPUS_CLOCK_RATE * 5).contains(&elapsed) {
+                elapsed
+            } else {
+                OPUS_CLOCK_RATE / 50
+            });
+        }
+        self.last = Some((sequence, timestamp));
+        Some(self.ticks * 1_000_000 / u64::from(OPUS_CLOCK_RATE))
+    }
+}
+
+async fn receive_audio(track: Arc<TrackRemote>, output: mpsc::Sender<AudioPacket>) {
+    let mut clock = AudioTimeline::default();
     loop {
         let packet = tokio::select! {
             _ = output.closed() => return,
@@ -332,14 +362,33 @@ async fn receive_audio(track: Arc<TrackRemote>, output: mpsc::Sender<Bytes>) {
                 Err(_) => return,
             },
         };
-        let sequence = packet.header.sequence_number;
-        if !(1..=MAX_OPUS_BYTES).contains(&packet.payload.len())
-            || last_sequence
-                .is_some_and(|last| !(1..=i16::MAX as u16).contains(&sequence.wrapping_sub(last)))
-        {
+        if !(1..=MAX_OPUS_BYTES).contains(&packet.payload.len()) {
             continue;
         }
-        last_sequence = Some(sequence);
-        let _ = output.try_send(packet.payload);
+        if let Some(presentation_us) =
+            clock.observe(packet.header.sequence_number, packet.header.timestamp)
+        {
+            let _ = output.try_send(AudioPacket {
+                encoded: packet.payload,
+                presentation_us,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    #[test]
+    fn audio_timeline_unwraps_and_preserves_gaps() {
+        let mut timeline = AudioTimeline::default();
+        let first = u32::MAX - 500;
+        assert_eq!(timeline.observe(u16::MAX, first), Some(0));
+        assert_eq!(timeline.observe(0, first.wrapping_add(960)), Some(20_000));
+        assert_eq!(timeline.observe(0, first.wrapping_add(960)), None);
+        assert_eq!(timeline.observe(3, first.wrapping_add(3840)), Some(80_000));
+        assert_eq!(timeline.observe(2, first.wrapping_add(2880)), None);
+        assert_eq!(timeline.observe(4, 12), Some(100_000));
     }
 }

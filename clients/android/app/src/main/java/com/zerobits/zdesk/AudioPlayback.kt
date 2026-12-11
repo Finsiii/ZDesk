@@ -56,21 +56,21 @@ internal class AudioPlayback : AutoCloseable {
             try {
                 val info = MediaCodec.BufferInfo()
                 var input = -1
-                var timestamp = 0L
                 var currentGain = -1f
                 var started = false
+                var pcmTiming: PcmTiming? = null
                 while (running.get()) {
                     if (input < 0) input = codec.dequeueInputBuffer(10_000)
                     if (input >= 0) {
                         val buffer = checkNotNull(codec.getInputBuffer(input))
                         buffer.clear()
-                        val bytes = NativeCore.audio(handle, buffer, 20)
+                        val packet = NativeCore.audio(handle, buffer, 20)
                         if (!running.get()) break
-                        check(bytes >= 0) { "Audio stream ended" }
-                        if (bytes > 0) {
-                            check(bytes <= MAX_OPUS_PACKET && bytes <= buffer.capacity())
-                            codec.queueInputBuffer(input, 0, bytes, timestamp, 0)
-                            timestamp += FRAME_US
+                        check(packet >= 0) { "Audio stream ended" }
+                        if (packet > 0) {
+                            val bytes = (packet and AUDIO_LENGTH_MASK).toInt()
+                            check(bytes in 1..MAX_OPUS_PACKET && bytes <= buffer.capacity())
+                            codec.queueInputBuffer(input, 0, bytes, packet ushr 11, 0)
                             input = -1
                         }
                     }
@@ -79,6 +79,7 @@ internal class AudioPlayback : AutoCloseable {
                         try {
                             if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                                 val audio = track ?: outputTrack(codec.outputFormat).also { track = it }
+                                val timing = pcmTiming ?: PcmTiming(audio).also { pcmTiming = it }
                                 val value = gain
                                 if (value != currentGain) {
                                     check(audio.setVolume(value) == AudioTrack.SUCCESS)
@@ -87,6 +88,9 @@ internal class AudioPlayback : AutoCloseable {
                                 val buffer = checkNotNull(codec.getOutputBuffer(output))
                                 buffer.limit(info.offset + info.size)
                                 buffer.position(info.offset)
+                                timing.silenceBefore(info.presentationTimeUs, info.size, audio.underrunCount)?.let {
+                                    queuePcm(audio, it, running)
+                                }
                                 val written = queuePcm(audio, buffer, running)
                                 if (written > 0 && !started) {
                                     Log.i("ZDesk", "Audio playback started (MediaCodec and AudioTrack)")
@@ -112,6 +116,26 @@ internal class AudioPlayback : AutoCloseable {
             }
         } finally {
             codec.release()
+        }
+    }
+
+    private class PcmTiming(track: AudioTrack) {
+        private val bytesPerFrame = track.channelCount *
+            if (track.audioFormat == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
+        private var silence: ByteBuffer? = null
+        private var endUs: Long? = null
+        private var underruns = track.underrunCount
+
+        fun silenceBefore(presentationUs: Long, size: Int, currentUnderruns: Int): ByteBuffer? {
+            val gap = endUs?.let { presentationUs - it }
+            val continuing = currentUnderruns == underruns
+            underruns = currentUnderruns
+            endUs = presentationUs + (size / bytesPerFrame) * 1_000_000L / SAMPLE_RATE
+            if (!continuing || gap == null || gap !in 2_500L..100_000L) return null
+            val buffer = silence ?: ByteBuffer.allocateDirect(SAMPLE_RATE / 10 * bytesPerFrame).also { silence = it }
+            buffer.clear()
+            buffer.limit((gap * SAMPLE_RATE / 1_000_000L).toInt() * bytesPerFrame)
+            return buffer
         }
     }
 
@@ -184,7 +208,7 @@ internal class AudioPlayback : AutoCloseable {
         const val SAMPLE_RATE = 48_000
         const val CHANNELS = 2
         const val MAX_OPUS_PACKET = 1275
-        const val FRAME_US = 20_000L
+        const val AUDIO_LENGTH_MASK = (1L shl 11) - 1
         const val OUTPUT_STALL_MS = 500L
         const val OUTPUT_RETRY_NS = 5_000_000L
     }

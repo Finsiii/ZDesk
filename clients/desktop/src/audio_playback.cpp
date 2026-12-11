@@ -9,18 +9,39 @@
 namespace {
 constexpr size_t maxOpusPacket = 1275;
 constexpr auto packetDuration = 20 * GST_MSECOND;
+constexpr auto maxPlayoutOffset = 120 * GST_MSECOND;
+constexpr auto startupBuffer = 30 * GST_MSECOND;
+constexpr uint64_t audioLengthMask = (1ULL << 11) - 1;
 
 void feedAudio(std::stop_token stop, GstAppSrc *source, int64_t handle) {
     std::array<uint8_t, maxOpusPacket> encoded{};
+    uint64_t firstPacketUs = 0;
+    GstClockTime firstPlayout = GST_CLOCK_TIME_NONE;
     while (!stop.stop_requested()) {
-        const auto size = zdesk_audio(handle, encoded.data(), encoded.size(), 40);
-        if (size < 0 || stop.stop_requested()) break;
-        if (size == 0) continue;
-        if (size_t(size) > encoded.size()) break;
+        const auto packet = zdesk_timed_audio(handle, encoded.data(), encoded.size(), 40);
+        if (packet < 0 || stop.stop_requested()) break;
+        if (packet == 0) continue;
+        const auto size = uint64_t(packet) & audioLengthMask;
+        if (!size || size > encoded.size()) break;
+        const auto timeUs = uint64_t(packet) >> 11;
+        const auto running = gst_element_get_current_running_time(GST_ELEMENT(source));
+        const auto now = GST_CLOCK_TIME_IS_VALID(running) ? running : 0;
+        auto playback = GST_CLOCK_TIME_NONE;
+        if (GST_CLOCK_TIME_IS_VALID(firstPlayout) && timeUs >= firstPacketUs)
+            playback = firstPlayout + (timeUs - firstPacketUs) * GST_USECOND;
+        const bool reset = !GST_CLOCK_TIME_IS_VALID(playback)
+            || playback > now + maxPlayoutOffset || now > playback + maxPlayoutOffset;
+        if (reset) {
+            firstPacketUs = timeUs;
+            firstPlayout = now + startupBuffer;
+            playback = firstPlayout;
+        }
         auto *buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
         if (!buffer) break;
         gst_buffer_fill(buffer, 0, encoded.data(), size);
+        GST_BUFFER_PTS(buffer) = playback;
         GST_BUFFER_DURATION(buffer) = packetDuration;
+        if (reset) GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
         if (gst_app_src_push_buffer(source, buffer) != GST_FLOW_OK) break;
     }
     if (!stop.stop_requested()) gst_app_src_end_of_stream(source);
@@ -39,7 +60,7 @@ bool AudioPlayback::start(int64_t handle) {
     stop();
     GError *error = nullptr;
     pipeline_ = gst_parse_launch(
-        "appsrc name=audio_source is-live=true do-timestamp=true format=time max-bytes=0 "
+        "appsrc name=audio_source is-live=true format=time max-bytes=0 "
         "max-buffers=4 block=false leaky-type=downstream "
         "caps=\"audio/x-opus,rate=(int)48000,channels=(int)2,channel-mapping-family=(int)0\" "
         "! opusdec ! audioconvert ! audioresample ! volume name=audio_volume ! autoaudiosink", &error);

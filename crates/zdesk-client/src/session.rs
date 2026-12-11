@@ -11,7 +11,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bytes::Bytes;
 use serde::Serialize;
 use tokio::{
     runtime::Runtime,
@@ -21,7 +20,7 @@ use zdesk_core::{
     identity::{Identity, decode_certificate},
     protocol::{Button, HostStats, Input, VideoFormat},
     rendezvous::retry_delay,
-    rtc::{ClientProfile, ClientSession, ConnectionType, Frame},
+    rtc::{AudioPacket, ClientProfile, ClientSession, ConnectionType, Frame},
 };
 
 use crate::workspace;
@@ -30,6 +29,7 @@ const MAX_SESSIONS: usize = 4;
 const MAX_DECODER_WAIT: Duration = Duration::from_millis(40);
 const LENGTH_MASK: u64 = (1 << 22) - 1;
 const KEYFRAME_FLAG: u64 = 1 << 22;
+pub(crate) const AUDIO_LENGTH_MASK: i64 = (1 << 11) - 1;
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -55,7 +55,7 @@ enum State {
 pub(crate) struct Session {
     state: Mutex<State>,
     frames: Mutex<Receiver<Frame>>,
-    audio: Mutex<Receiver<Bytes>>,
+    audio: Mutex<Receiver<AudioPacket>>,
     audio_stalled: AtomicBool,
     input: mpsc::Sender<Input>,
     stop: watch::Sender<bool>,
@@ -260,7 +260,7 @@ impl Session {
         &self,
         peer: &mut ClientSession,
         output: &std::sync::mpsc::SyncSender<Frame>,
-        audio_output: &std::sync::mpsc::SyncSender<Bytes>,
+        audio_output: &std::sync::mpsc::SyncSender<AudioPacket>,
         events: &mut mpsc::Receiver<Input>,
         stopped: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -443,7 +443,7 @@ impl Session {
         metadata as i64
     }
 
-    pub(crate) fn audio_packet(&self, destination: &mut [u8], wait_ms: u32) -> i32 {
+    pub(crate) fn audio_packet(&self, destination: &mut [u8], wait_ms: u32) -> i64 {
         if self.audio_stalled.load(Ordering::Relaxed)
             || !self
                 .state
@@ -470,10 +470,12 @@ impl Session {
                 Err(RecvTimeoutError::Disconnected) => return -1,
             }
         };
-        let Some(destination) = destination.get_mut(..packet.len()) else {
+        let size = packet.encoded.len();
+        let Some(destination) = destination.get_mut(..size) else {
             return -2;
         };
-        destination.copy_from_slice(&packet);
-        packet.len() as i32
+        destination.copy_from_slice(&packet.encoded);
+        debug_assert!(size as i64 <= AUDIO_LENGTH_MASK);
+        (packet.presentation_us as i64) << 11 | size as i64
     }
 }

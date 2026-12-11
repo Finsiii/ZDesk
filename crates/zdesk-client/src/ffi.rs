@@ -124,6 +124,21 @@ pub unsafe extern "C" fn zdesk_audio(
     capacity: usize,
     wait_ms: u32,
 ) -> i32 {
+    let metadata = unsafe { zdesk_timed_audio(handle, out, capacity, wait_ms) };
+    if metadata < 0 {
+        metadata as i32
+    } else {
+        (metadata & session::AUDIO_LENGTH_MASK) as i32
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zdesk_timed_audio(
+    handle: i64,
+    out: *mut u8,
+    capacity: usize,
+    wait_ms: u32,
+) -> i64 {
     let Some(session) = session::get(handle) else {
         return -1;
     };

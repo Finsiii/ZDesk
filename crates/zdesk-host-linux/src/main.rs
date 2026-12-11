@@ -525,6 +525,7 @@ async fn stream(
         .filter(|_| peer.has_audio())
         .map(audio::Source::capture);
     let mut audio_open = audio.is_some();
+    let mut last_audio_slot: Option<u64> = None;
     let started = Instant::now();
     let (mut frames, mut bytes) = (0u64, 0u64);
     let period = Duration::from_secs(1);
@@ -594,7 +595,9 @@ async fn stream(
                 }
             } => match packet {
                 Some(packet) => {
-                    if let Err(error) = peer.send_audio(packet).await {
+                    let skipped = last_audio_slot.replace(packet.slot)
+                        .map_or(0, |last| packet.slot.saturating_sub(last).saturating_sub(1).min(250) as u16);
+                    if let Err(error) = peer.send_audio_with_gap(packet.encoded, skipped).await {
                         tracing::warn!(%error, "Audio delivery stopped");
                         audio_open = false;
                         if let Some(audio) = &mut audio {

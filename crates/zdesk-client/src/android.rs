@@ -145,7 +145,7 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_audio(
     handle: jlong,
     buffer: JByteBuffer<'_>,
     wait_ms: jint,
-) -> jint {
+) -> jlong {
     let Some(session) = session::get(handle) else {
         return -1;
     };

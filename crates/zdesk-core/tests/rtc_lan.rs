@@ -120,16 +120,25 @@ async fn granted_opus_payload_reaches_the_paired_viewer() -> Result<()> {
     assert!(host.send_audio(Bytes::from(vec![0; 1276])).await.is_err());
     let silence = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
     let received = timeout(Duration::from_secs(3), async {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        let mut interval = tokio::time::interval(Duration::from_millis(60));
+        let mut samples = Vec::with_capacity(2);
         loop {
             tokio::select! {
-                sample = packets.recv() => break sample.context("audio queue closed"),
-                _ = interval.tick() => host.send_audio(silence.clone()).await?,
+                sample = packets.recv() => {
+                    samples.push(sample.context("audio queue closed")?);
+                    if samples.len() == 2 {
+                        break Ok::<_, anyhow::Error>(samples);
+                    }
+                }
+                _ = interval.tick() => host.send_audio_with_gap(silence.clone(), 2).await?,
             }
         }
     })
     .await??;
-    assert_eq!(received, silence);
+    assert_eq!(received[0].encoded, silence);
+    assert_eq!(received[1].encoded, silence);
+    assert_eq!(received[0].presentation_us, 0);
+    assert_eq!(received[1].presentation_us, 60_000);
     client.close().await
 }
 

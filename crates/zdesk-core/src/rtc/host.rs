@@ -295,6 +295,11 @@ impl HostSession {
     }
 
     pub async fn send_audio(&self, encoded: Bytes) -> Result<()> {
+        self.send_audio_with_gap(encoded, 0).await
+    }
+
+    pub async fn send_audio_with_gap(&self, encoded: Bytes, skipped: u16) -> Result<()> {
+        ensure!(skipped <= 250, "invalid Opus send gap");
         ensure!(
             (1..=MAX_OPUS_BYTES).contains(&encoded.len()),
             "invalid Opus payload length"
@@ -305,6 +310,7 @@ impl HostSession {
             track.write_sample(&Sample {
                 data: encoded,
                 duration: Duration::from_millis(20),
+                prev_dropped_packets: skipped,
                 ..Default::default()
             }),
         )
