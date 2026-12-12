@@ -83,6 +83,17 @@ for most physical Android devices. Use `x86_64` for that architecture, or leave
 the variable unset to package both. Add `ZDESK_BUILD_TSNET=1` to include the
 [embedded Tailscale provider](CONNECT.md#embedded-tailscale-setup).
 
+To build a release APK, use `ZDESK_ANDROID_VARIANT=release`. The APK is written
+to `clients/android/app/build/outputs/apk/release/app-release-unsigned.apk`.
+Sign it with the Android release key using the SDK's [apksigner](https://developer.android.com/tools/apksigner).
+
+```sh
+ZDESK_ANDROID_VARIANT=release ZDESK_BUILD_TSNET=1 scripts/build-android.sh
+apksigner sign --ks release.jks --out zdesk-android.apk \
+  clients/android/app/build/outputs/apk/release/app-release-unsigned.apk
+apksigner verify --print-certs zdesk-android.apk
+```
+
 Use **Share my certificate** once to send the Android public certificate to the
 host owner. The host must authorize that certificate for the requested access.
 

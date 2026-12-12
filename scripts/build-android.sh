@@ -9,6 +9,11 @@ toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 : "${CARGO_BUILD_JOBS:=3}"
 export CARGO_BUILD_JOBS
 gradle_properties=()
+variant="${ZDESK_ANDROID_VARIANT:-debug}"
+case "$variant" in
+    debug|release) ;;
+    *) printf 'ZDESK_ANDROID_VARIANT must be debug or release\n' >&2; exit 2 ;;
+esac
 target_abi="${ZDESK_ANDROID_ABI:-}"
 case "$target_abi" in
     '') ;;
@@ -42,4 +47,4 @@ for entry in "x86_64-linux-android:x86_64:amd64" "aarch64-linux-android:arm64-v8
     fi
 done
 cd "$root/clients/android"
-"${ZDESK_GRADLE:-./gradlew}" --no-daemon "${gradle_properties[@]}" :app:assembleDebug
+"${ZDESK_GRADLE:-./gradlew}" --no-daemon "${gradle_properties[@]}" ":app:assemble${variant^}"
