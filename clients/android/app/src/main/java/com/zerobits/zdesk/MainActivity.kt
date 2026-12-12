@@ -152,6 +152,7 @@ class MainActivity : ComponentActivity() {
     private var audioFailed by mutableStateOf(false)
     private var appearance by mutableStateOf(AppAppearance.Dark)
     private var pointerSensitivity by mutableStateOf(1.25f)
+    private var streamHeight by mutableStateOf(0)
     private var heldModifiers by mutableStateOf(setOf<Int>())
     private val decoder = SurfaceDecoder()
     private val audio = AudioPlayback()
@@ -195,6 +196,8 @@ class MainActivity : ComponentActivity() {
         appearance = AppAppearance.entries.firstOrNull { it.name == savedAppearance } ?: AppAppearance.Dark
         pointerSensitivity = getPreferences(MODE_PRIVATE).getFloat("pointer_sensitivity", 1.25f)
             .takeIf { it.isFinite() }?.coerceIn(0.5f, 2.5f) ?: 1.25f
+        val savedHeight = getPreferences(MODE_PRIVATE).getInt("stream_height", 0)
+        streamHeight = StreamResolution.choices.firstOrNull { it.height == savedHeight && it.supported() }?.height ?: 0
         setContent {
             val activityScope = rememberCoroutineScope()
             var signInJob by remember { mutableStateOf<Job?>(null) }
@@ -376,7 +379,7 @@ class MainActivity : ComponentActivity() {
                                     break
                                 }
                                 if (!workspaceMode && next.frames > 240 && rendered == 0L) {
-                                    disconnect("The Android decoder did not render video", VIDEO_RECOVERY)
+                                    handleVideoFailure("The Android decoder did not render video")
                                     break
                                 }
                                 delay(250)
@@ -663,7 +666,11 @@ class MainActivity : ComponentActivity() {
             playback = VideoPlayback()
             workspaceMode = workspace
             monitorTailscaleNetwork()
-            handle = NativeCore.openSelected(identityPath, address.trim(), certificate.trim(), path?.id ?: 0, workspace)
+            handle = if (workspace) {
+                NativeCore.openSelected(identityPath, address.trim(), certificate.trim(), path?.id ?: 0, true)
+            } else {
+                NativeCore.openDesktop(identityPath, address.trim(), certificate.trim(), path?.id ?: 0, streamHeight)
+            }
         } catch (error: IllegalArgumentException) {
             pendingDevice = null
             notice = error.localizedMessage ?: "Could not open session"
@@ -698,6 +705,25 @@ class MainActivity : ComponentActivity() {
         attempt?.let { deviceHealth[it.address.trim() to it.certificate.trim()] = health }
     }
 
+    private fun setStreamResolution(height: Int) {
+        if (handle == 0L || workspaceMode || !NativeCore.setStreamResolution(handle, height)) return
+        heldModifiers = emptySet()
+        saveStreamResolution(height)
+    }
+
+    private fun saveStreamResolution(height: Int) {
+        streamHeight = height
+        getPreferences(MODE_PRIVATE).edit().putInt("stream_height", height).apply()
+    }
+
+    private fun handleVideoFailure(message: String) {
+        val recovery = if (streamHeight > 1080) {
+            saveStreamResolution(0)
+            "Retry connection to use the host's default resolution."
+        } else VIDEO_RECOVERY
+        disconnect(message, recovery)
+    }
+
     private fun send(kind: Int, a: Int = 0, b: Int = 0) {
         if (kind == RELEASE) heldModifiers = emptySet()
         val session = handle
@@ -723,6 +749,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun SessionScreen(session: Long) {
+        var resolutionDialog by remember(session) { mutableStateOf(false) }
         DisposableEffect(session) {
             val keepScreenOn = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
             val wasOn = window.attributes.flags and keepScreenOn != 0
@@ -781,6 +808,10 @@ class MainActivity : ComponentActivity() {
                 }
                 DropdownMenu(expanded = controls, onDismissRequest = { controls = false }) {
                     DropdownMenuItem(text = { Text(fullscreenLabel) }, onClick = toggleFullscreen)
+                    DropdownMenuItem(text = { Text("Stream resolution") }, onClick = {
+                        controls = false
+                        resolutionDialog = true
+                    })
                     DropdownMenuItem(text = { Text("Connection Doctor") }, onClick = {
                         controls = false
                         send(RELEASE)
@@ -832,6 +863,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+        if (resolutionDialog) {
+            StreamResolutionDialog(
+                selected = streamHeight,
+                width = description.width,
+                height = description.height,
+                close = { resolutionDialog = false },
+                select = { height ->
+                    resolutionDialog = false
+                    setStreamResolution(height)
+                },
+            )
         }
         val dimensions = "${description.width} × ${description.height}"
         val videoStatus = buildList {
@@ -890,7 +933,7 @@ class MainActivity : ComponentActivity() {
                                 onError = { error ->
                                     runOnUiThread {
                                         if (handle == session && details.generation == description.generation) {
-                                            disconnect(error, VIDEO_RECOVERY)
+                                            handleVideoFailure(error)
                                         }
                                     }
                                 },
@@ -1150,6 +1193,6 @@ class MainActivity : ComponentActivity() {
         private const val DEBUG_CLEAR_TSNET_FIXTURE = "com.zerobits.zdesk.DEBUG_CLEAR_TSNET_FIXTURE"
         private const val DEBUG_ORIENTATION = "com.zerobits.zdesk.DEBUG_ORIENTATION"
         private const val VIDEO_RECOVERY =
-            "Reconnect and try a lower resolution on the host if video still fails."
+            "Reconnect, then open Options and choose a lower stream resolution."
     }
 }

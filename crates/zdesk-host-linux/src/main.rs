@@ -275,8 +275,8 @@ async fn main() -> Result<()> {
             );
             let format = VideoFormat { width, height, fps }.validate()?;
             ensure!(
-                width <= 1920 && height <= 1080,
-                "this H.264 profile supports up to 1920x1080"
+                !format.is_large() || fps <= 30,
+                "stream resolutions above 1080p support up to 30 FPS"
             );
             let managed = identity.is_none();
             let identity_path = identity.map_or_else(pairing::default_identity_path, Ok)?;
@@ -773,11 +773,12 @@ async fn serve(
 async fn stream(
     mut peer: HostSession,
     backend: Backend,
-    settings: media::Settings,
+    mut settings: media::Settings,
     control: bool,
     audio_source: Option<audio::Source>,
     mut stopped: watch::Receiver<bool>,
 ) -> Result<()> {
+    settings.format = peer.format;
     tracing::info!(connection_type = ?peer.connection_type, "WebRTC session established");
     let capture_backend = match backend {
         Backend::X11 { .. } => "x11",

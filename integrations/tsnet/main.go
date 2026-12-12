@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"syscall"
 	"unsafe"
 )
 
@@ -19,6 +20,7 @@ const (
 	maxAddressLength = 32
 	invalidHandle    = -1
 	timedOut         = -2
+	stateBusy        = -3
 )
 
 func main() {}
@@ -43,6 +45,9 @@ func zdesk_tsnet_start(configJSON *C.char, ipv4Out *C.uint8_t) C.int64_t {
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return timedOut
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return stateBusy
 		}
 		return invalidHandle
 	}

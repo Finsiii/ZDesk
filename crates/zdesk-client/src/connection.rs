@@ -20,6 +20,7 @@ pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
                         | ErrorKind::NotConnected
                         | ErrorKind::TimedOut
                         | ErrorKind::UnexpectedEof
+                        | ErrorKind::WouldBlock
                 )
             })
     })
@@ -151,14 +152,18 @@ impl Route {
         &self,
         identity: &Identity,
         profile: &str,
+        height: u16,
     ) -> Result<ClientSession> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(node) = &self.tailscale {
             let pinned = decode_certificate(profile)?;
             let (stream, overlay) = node.open_session(self.address).await?;
-            return ClientSession::connect_overlay(stream, identity, pinned, overlay).await;
+            return ClientSession::connect_overlay_requested(
+                stream, identity, pinned, overlay, height,
+            )
+            .await;
         }
-        ClientSession::connect_profile(self.address, identity, profile).await
+        ClientSession::connect_profile_requested(self.address, identity, profile, height).await
     }
 
     pub(crate) async fn workspace(

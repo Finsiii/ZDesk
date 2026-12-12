@@ -71,6 +71,8 @@ pub(crate) struct Session {
     playout: Mutex<Playout>,
     input: InputQueue,
     stop: watch::Sender<bool>,
+    #[cfg(any(target_os = "android", test))]
+    stream_height: watch::Sender<u16>,
     received: AtomicU64,
     dropped: AtomicU64,
     bytes: AtomicU64,
@@ -176,10 +178,25 @@ pub(crate) fn open(
     profile: &str,
     selection: Selection,
 ) -> Result<i64> {
+    open_requested(identity, address, profile, selection, 0)
+}
+
+pub(crate) fn open_requested(
+    identity: &Path,
+    address: &str,
+    profile: &str,
+    selection: Selection,
+    height: u16,
+) -> Result<i64> {
+    ensure!(
+        height == 0 || VideoFormat::at_height(height, 30).is_some(),
+        "Unsupported stream resolution"
+    );
     let config = config_path(identity);
     let (identity, address, profile, provider) = endpoint(identity, address, profile, selection)?;
     let runtime = runtime()?;
     let (stop, mut stopped) = watch::channel(false);
+    let (stream_height, mut resolution) = watch::channel(height);
     let (output, frames) = sync_channel(3);
     let (audio_output, audio) = sync_channel(6);
     let session = Arc::new(Session {
@@ -192,6 +209,8 @@ pub(crate) fn open(
         playout: Mutex::new(Playout::default()),
         input: InputQueue::default(),
         stop,
+        #[cfg(any(target_os = "android", test))]
+        stream_height,
         received: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
@@ -199,6 +218,8 @@ pub(crate) fn open(
     });
     let handle = insert(Handle::Desktop(Arc::clone(&session)))?;
     runtime.spawn(async move {
+        #[cfg(not(any(target_os = "android", test)))]
+        let _stream_height = stream_height;
         let mut route: Option<Route> = None;
         let mut generation = 0u32;
         let mut recovery = Recovery::new();
@@ -210,12 +231,13 @@ pub(crate) fn open(
                 break;
             }
             let started = Instant::now();
+            let height = *resolution.borrow_and_update();
             let connect = async {
                 let active = match &mut route {
                     Some(active) => active,
                     vacant => vacant.insert(Route::start(provider, address, config.clone()).await?),
                 };
-                active.desktop(&identity, &profile).await
+                active.desktop(&identity, &profile, height).await
             };
             let connected = tokio::select! {
                 _ = stopped.changed() => break,
@@ -252,10 +274,11 @@ pub(crate) fn open(
             });
             let result = tokio::select! {
                 biased;
-                _ = recovery.lost_connection() => Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into()),
-                result = session.run_media(&mut peer, &output, &audio_output, &mut stopped, active) => result,
+                _ = resolution.changed() => None,
+                _ = recovery.lost_connection() => Some(Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into())),
+                result = session.run_media(&mut peer, &output, &audio_output, &mut stopped, active) => Some(result),
             };
-            if result.is_err() {
+            if result.as_ref().is_none_or(Result::is_err) {
                 session.update(State::Reconnecting { attempt: 0 });
                 session.input.clear();
                 if let Ok(frames) = session.frames.lock() {
@@ -275,7 +298,9 @@ pub(crate) fn open(
             if let Err(error) = peer.close().await {
                 tracing::debug!(%error, "client network cleanup");
             }
-            if result.is_ok() || !recovery.next_attempt(&mut stopped).await {
+            if let Some(result) = result
+                && (result.is_ok() || !recovery.next_attempt(&mut stopped).await)
+            {
                 break;
             }
         }
@@ -285,6 +310,18 @@ pub(crate) fn open(
 }
 
 impl Session {
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_stream_height(&self, height: u16) -> bool {
+        if height != 0 && VideoFormat::at_height(height, 30).is_none() {
+            return false;
+        }
+        self.stream_height.send_if_modified(|current| {
+            let changed = *current != height;
+            *current = height;
+            changed
+        })
+    }
+
     async fn run_media(
         &self,
         peer: &mut ClientSession,
@@ -673,6 +710,13 @@ mod tests {
             let (peer, _) = tokio::try_join!(accept(), wait_generation(1))?;
             drop(peer);
             let (_peer, _) = tokio::try_join!(accept(), wait_generation(2))?;
+            assert!(
+                get(handle)
+                    .context("client session disappeared")?
+                    .set_stream_height(720)
+            );
+            let (resized, _) = tokio::try_join!(accept(), wait_generation(3))?;
+            assert_eq!(resized.format.height, 720);
             Ok::<_, anyhow::Error>(())
         };
         let outcome = tokio::time::timeout(Duration::from_secs(10), result).await;
@@ -708,6 +752,7 @@ mod tests {
             playout: Mutex::default(),
             input: InputQueue::default(),
             stop,
+            stream_height: watch::channel(0).0,
             received: Default::default(),
             dropped: Default::default(),
             bytes: Default::default(),

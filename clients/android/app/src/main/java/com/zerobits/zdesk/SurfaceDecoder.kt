@@ -1,6 +1,7 @@
 package com.zerobits.zdesk
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
@@ -41,9 +42,16 @@ internal class SurfaceDecoder : AutoCloseable {
                 }
                 val firstFrame = ByteBuffer.allocateDirect(2 * 1024 * 1024)
                 val firstMetadata = firstKeyframe(running, handle, firstFrame) ?: return@execute
-                val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                val codec = if (width > 1920 || height > 1080) {
+                    format.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                    val name = MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format)
+                    checkNotNull(name) { "The Android decoder cannot display ${width}×${height}." }
+                    MediaCodec.createByCodecName(name)
+                } else {
+                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                }
                 try {
-                    val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
                     format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, firstFrame.capacity())
                     firstFrame.limit(frameSize(firstMetadata))
                     format.setByteBuffer("csd-0", parameterSet(firstFrame, 7))

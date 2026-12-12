@@ -158,6 +158,26 @@ pub struct VideoFormat {
 }
 
 impl VideoFormat {
+    pub fn at_height(height: u16, fps: u16) -> Option<Self> {
+        let width = match height {
+            540 => 960,
+            720 => 1280,
+            1080 => 1920,
+            1440 => 2560,
+            2160 => 3840,
+            _ => return None,
+        };
+        Some(Self {
+            width,
+            height,
+            fps: if height > 1080 { fps.min(30) } else { fps },
+        })
+    }
+
+    pub fn is_large(self) -> bool {
+        self.width > 1920 || self.height > 1080
+    }
+
     pub fn validate(self) -> Result<Self> {
         ensure!(
             (64..=3840).contains(&self.width) && self.width.is_multiple_of(2),

@@ -65,6 +65,15 @@ impl ClientSession {
         identity: &Identity,
         pinned: CertificateDer<'static>,
     ) -> Result<Self> {
+        Self::connect_requested(address, identity, pinned, 0).await
+    }
+
+    pub async fn connect_requested(
+        address: SocketAddr,
+        identity: &Identity,
+        pinned: CertificateDer<'static>,
+        height: u16,
+    ) -> Result<Self> {
         ensure!(private_address(address.ip()), "LAN address required");
         let signaling = signaling::connect(address, identity, pinned).await?;
         let local = signaling.get_ref().0.local_addr()?.ip();
@@ -74,6 +83,7 @@ impl ClientSession {
                 local,
                 remote: address.ip(),
             },
+            height,
         )
         .await
     }
@@ -83,12 +93,22 @@ impl ClientSession {
         identity: &Identity,
         profile: &str,
     ) -> Result<Self> {
+        Self::connect_profile_requested(address, identity, profile, 0).await
+    }
+
+    pub async fn connect_profile_requested(
+        address: SocketAddr,
+        identity: &Identity,
+        profile: &str,
+        height: u16,
+    ) -> Result<Self> {
         let profile = profile.trim();
         if !profile.starts_with('{') {
-            return Self::connect(
+            return Self::connect_requested(
                 address,
                 identity,
                 crate::identity::decode_certificate(profile)?,
+                height,
             )
             .await;
         }
@@ -107,6 +127,7 @@ impl ClientSession {
                 local,
                 options: &profile.internet.ice,
             },
+            height,
         )
         .await
     }
@@ -117,16 +138,27 @@ impl ClientSession {
         pinned: CertificateDer<'static>,
         overlay: OverlayTransport,
     ) -> Result<Self> {
+        Self::connect_overlay_requested(stream, identity, pinned, overlay, 0).await
+    }
+
+    pub async fn connect_overlay_requested(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+        identity: &Identity,
+        pinned: CertificateDer<'static>,
+        overlay: OverlayTransport,
+        height: u16,
+    ) -> Result<Self> {
         let signaling = signaling::connect_stream(stream, identity, pinned).await?;
-        Self::negotiate(signaling, PeerTransport::Overlay(overlay)).await
+        Self::negotiate(signaling, PeerTransport::Overlay(overlay), height).await
     }
 
     async fn negotiate(
         mut signaling: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
         transport: PeerTransport<'_>,
+        height: u16,
     ) -> Result<Self> {
         let policy = transport.policy();
-        let mut peer = Peer::new(transport, true).await?;
+        let mut peer = Peer::new(transport, true, height > 1080).await?;
         let (frame_tx, frames) = mpsc::channel(4);
         let (keyframe_request, pending_refresh) = mpsc::channel(1);
         let mut pending_refresh = Some(pending_refresh);
@@ -265,7 +297,8 @@ impl ClientSession {
                 let _ = opened.try_send(());
             })
         }));
-        let sdp = peer.gather(peer.create_offer(None).await?).await?;
+        let sdp =
+            super::resolution::offer(peer.gather(peer.create_offer(None).await?).await?, height)?;
         timeout(
             HANDSHAKE_TIMEOUT,
             protocol::write(

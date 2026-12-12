@@ -26,6 +26,7 @@ use webrtc_util::conn::Conn;
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 const DIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
 const BRIDGE_TIMED_OUT: i32 = -2;
+const BRIDGE_STATE_BUSY: i32 = -3;
 const HOSTED_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const HOSTED_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 pub fn bridge_available() -> bool {
@@ -428,6 +429,13 @@ impl Node {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Timed out waiting for the Tailscale control server",
+            )
+            .into());
+        }
+        if handle == i64::from(BRIDGE_STATE_BUSY) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Waiting for the previous Tailscale node to release its state",
             )
             .into());
         }

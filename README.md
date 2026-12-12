@@ -242,6 +242,13 @@ to release the first session and admit the waiting device. The host continues
 to share the same desktop and authorized monitor. The new client establishes
 its own media connection and viewport.
 
+In Android remote desktop, open **Options → Stream resolution** to select the
+host default, 540p, 720p, 1080p, 1440p, or 4K UHD. The session reconnects
+using the existing pairing. This changes the video canvas and leaves the Linux
+display mode untouched. 1440p and 4K UHD run at up to 30 FPS and require a
+compatible H.264 decoder. Lower-resolution sources are scaled up. Linux CLI
+clients can test a preset using `zdesk-client test --stream-height 2160`.
+
 On Linux with GStreamer Vulkan Video support, `zdesk-host serve --encoder vulkan`
 selects the optional Vulkan H.264 path. The NVENC and software paths are also
 available. See the [encoder comparison](docs/benchmarks/linux-release-candidate.md#1080p60-encoder-comparison).

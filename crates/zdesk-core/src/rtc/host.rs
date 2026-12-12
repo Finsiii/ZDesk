@@ -60,6 +60,7 @@ pub struct HostSession {
     picture_lost: watch::Receiver<u64>,
     stats: Option<watch::Sender<Bytes>>,
     pub connection_type: ConnectionType,
+    pub format: VideoFormat,
 }
 
 impl HostSession {
@@ -147,11 +148,12 @@ impl HostSession {
         let policy = transport.policy();
         let offer: Offer = timeout(HANDSHAKE_TIMEOUT, protocol::read(&mut signaling)).await??;
         ensure!(offer.revision == REVISION, "unsupported signaling revision");
+        let format = super::resolution::select(&offer.sdp, format)?;
         let offer = RTCSessionDescription::offer(policy.validate(offer.sdp)?)?;
         let audio = audio && sdp_has_opus(&offer, "recvonly")?;
-        let mut peer = Peer::new(transport, audio).await?;
+        let mut peer = Peer::new(transport, audio, format.is_large()).await?;
         let track = Arc::new(TrackLocalStaticRTP::new(
-            codec(),
+            codec(format.is_large()),
             "desktop".into(),
             "zdesk".into(),
         ));
@@ -275,6 +277,7 @@ impl HostSession {
             picture_lost,
             stats,
             connection_type,
+            format,
         })
     }
 

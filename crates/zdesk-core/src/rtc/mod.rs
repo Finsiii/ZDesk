@@ -5,6 +5,7 @@ mod latency;
 mod lease;
 mod media_clock;
 mod overlay;
+mod resolution;
 mod video;
 mod workspace;
 
@@ -69,12 +70,14 @@ pub fn private_address(ip: IpAddr) -> bool {
     }
 }
 
-fn codec() -> RTCRtpCodecCapability {
+fn codec(large: bool) -> RTCRtpCodecCapability {
+    let level = if large { "33" } else { "2a" };
     RTCRtpCodecCapability {
         mime_type: "video/H264".into(),
         clock_rate: VIDEO_CLOCK_RATE,
-        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e02a"
-            .into(),
+        sdp_fmtp_line: format!(
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e0{level}"
+        ),
         rtcp_feedback: vec![
             RTCPFeedback {
                 typ: "nack".into(),
@@ -133,11 +136,11 @@ struct Peer {
 }
 
 impl Peer {
-    async fn new(transport: PeerTransport<'_>, audio: bool) -> Result<Self> {
+    async fn new(transport: PeerTransport<'_>, audio: bool, large: bool) -> Result<Self> {
         let mut media = MediaEngine::default();
         media.register_codec(
             RTCRtpCodecParameters {
-                capability: codec(),
+                capability: codec(large),
                 payload_type: 102,
                 ..Default::default()
             },

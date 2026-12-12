@@ -47,6 +47,9 @@ enum Command {
         host_cert: PathBuf,
         #[arg(long)]
         tailscale_config: Option<PathBuf>,
+        /// Request a stream height such as 720, 1080, 1440 or 2160.
+        #[arg(long, default_value_t = 0)]
+        stream_height: u16,
         #[arg(long, default_value_t = 60)]
         frames: usize,
         #[arg(long, conflicts_with_all = ["frames", "hold_input"], value_parser = clap::value_parser!(u64).range(1..=120))]
@@ -117,6 +120,7 @@ async fn main() -> Result<()> {
             identity,
             host_cert,
             tailscale_config,
+            stream_height,
             frames,
             seconds,
             h264,
@@ -133,15 +137,22 @@ async fn main() -> Result<()> {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let mut session = if let Some(node) = &tailnet {
                 let (stream, overlay) = node.open_session(address).await?;
-                ClientSession::connect_overlay(
+                ClientSession::connect_overlay_requested(
                     stream,
                     &identity,
                     decode_certificate(&profile)?,
                     overlay,
+                    stream_height,
                 )
                 .await?
             } else {
-                ClientSession::connect_profile(address, &identity, &profile).await?
+                ClientSession::connect_profile_requested(
+                    address,
+                    &identity,
+                    &profile,
+                    stream_height,
+                )
+                .await?
             };
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let mut session = {
@@ -149,7 +160,13 @@ async fn main() -> Result<()> {
                     tailscale_config.is_none(),
                     "Embedded Tailscale is unavailable on this platform"
                 );
-                ClientSession::connect_profile(address, &identity, &profile).await?
+                ClientSession::connect_profile_requested(
+                    address,
+                    &identity,
+                    &profile,
+                    stream_height,
+                )
+                .await?
             };
             let connected = start.elapsed();
             let mut output = h264.map(std::fs::File::create).transpose()?;

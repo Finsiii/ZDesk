@@ -289,12 +289,34 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_openSelected(
     open_session(env, identity, address, pinned, open, selection)
 }
 
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_openDesktop(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    identity: JString<'_>,
+    address: JString<'_>,
+    pinned: JString<'_>,
+    selection: jint,
+    height: jint,
+) -> jlong {
+    open_session(
+        env,
+        identity,
+        address,
+        pinned,
+        |identity, address, pinned, selection| {
+            session::open_requested(identity, address, pinned, selection, u16::try_from(height)?)
+        },
+        selection,
+    )
+}
+
 fn open_session(
     mut env: JNIEnv<'_>,
     identity: JString<'_>,
     address: JString<'_>,
     pinned: JString<'_>,
-    open: fn(&Path, &str, &str, Selection) -> anyhow::Result<i64>,
+    open: impl FnOnce(&Path, &str, &str, Selection) -> anyhow::Result<i64>,
     selection: jint,
 ) -> jlong {
     let result = (|| -> anyhow::Result<i64> {
@@ -417,6 +439,18 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_playoutDelay(
     session::get(handle).map_or(0, |session| {
         session.playout_delay_us(capture_us as u64) as jint
     })
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_setStreamResolution(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    height: jint,
+) -> jboolean {
+    u8::from(u16::try_from(height).ok().is_some_and(|height| {
+        session::get(handle).is_some_and(|session| session.set_stream_height(height))
+    }))
 }
 
 #[unsafe(no_mangle)]
