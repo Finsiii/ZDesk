@@ -8,4 +8,7 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 6.5 REQUIRED COMPONENTS Gui Network Quick QuickControls2)
 qt_add_executable(zdesk-dashboard main.cpp controller.cpp controller.hpp)
 qt_add_resources(zdesk-dashboard "dashboard" PREFIX "/" FILES Dashboard.qml)
+set(ZDESK_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../android/app/src/main/res/font")
+qt_add_resources(zdesk-dashboard "interface_font" PREFIX "/fonts" BASE "${ZDESK_FONT_DIR}"
+    FILES "${ZDESK_FONT_DIR}/instrument_sans.ttf")
 target_link_libraries(zdesk-dashboard PRIVATE Qt6::Gui Qt6::Network Qt6::Quick Qt6::QuickControls2)

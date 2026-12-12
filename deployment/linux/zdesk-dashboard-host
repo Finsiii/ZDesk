@@ -13,7 +13,18 @@ case "${ZDESK_DASHBOARD_SCOPE:-share}" in
 esac
 case "${ZDESK_DASHBOARD_TRANSPORT:-lan}" in
     lan) network=() ;;
-    tailnet) network=(--tailscale-config "$config/host-tailscale.json" --pair-tailnet) ;;
+    tailnet)
+        account="${ZDESK_DASHBOARD_ACCOUNT:-legacy}"
+        if [[ "$account" == legacy ]]; then
+            enrollment="$config/host-tailscale.json"
+        elif [[ "$account" =~ ^account-[A-Za-z0-9]{6}$ ]]; then
+            enrollment="$config/tailscale-accounts/$account/host-tailscale.json"
+        else
+            printf 'Unknown ZDesk Tailscale account\n' >&2
+            exit 2
+        fi
+        network=(--tailscale-config "$enrollment" --pair-tailnet)
+        ;;
     *) printf 'Unknown ZDesk connection mode\n' >&2; exit 2 ;;
 esac
 

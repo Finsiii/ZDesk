@@ -4,7 +4,10 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QProcess>
+#include <QTemporaryDir>
 #include <QTimer>
+#include <QVariantList>
+#include <memory>
 
 class DashboardController final : public QObject {
     Q_OBJECT
@@ -18,9 +21,12 @@ class DashboardController final : public QObject {
     Q_PROPERTY(QString qr READ qr NOTIFY changed)
     Q_PROPERTY(int remaining READ remaining NOTIFY changed)
     Q_PROPERTY(QString auth READ auth NOTIFY changed)
+    Q_PROPERTY(QVariantList accounts READ accounts NOTIFY changed)
+    Q_PROPERTY(QString account READ account NOTIFY changed)
     Q_PROPERTY(bool loginBusy READ loginBusy NOTIFY changed)
     Q_PROPERTY(bool browserReady READ browserReady NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
+    Q_PROPERTY(int messagePage READ messagePage NOTIFY changed)
     Q_PROPERTY(bool failed READ failed NOTIFY changed)
 
 public:
@@ -36,9 +42,12 @@ public:
     QString qr() const { return m_qr; }
     int remaining() const { return m_remaining; }
     QString auth() const;
+    QVariantList accounts() const;
+    QString account() const { return m_account; }
     bool loginBusy() const { return m_login.state() != QProcess::NotRunning; }
     bool browserReady() const { return m_browser.isValid(); }
     QString message() const { return m_message; }
+    int messagePage() const { return m_messagePage; }
     bool failed() const { return m_failed; }
 
     Q_INVOKABLE void setTransport(const QString &transport);
@@ -50,6 +59,8 @@ public:
     Q_INVOKABLE void pair(bool control, bool metrics, bool files, bool terminal);
     Q_INVOKABLE void cancelPairing();
     Q_INVOKABLE void signIn();
+    Q_INVOKABLE void addAccount(const QString &name, const QString &key, bool keyMode);
+    Q_INVOKABLE void useAccount(const QString &account);
     Q_INVOKABLE void openBrowser();
     Q_INVOKABLE void cancelSignIn();
     Q_INVOKABLE void openClient();
@@ -58,20 +69,28 @@ signals:
     void changed();
 
 private:
+    enum Page { Computer = 0, Devices = 1, Tailscale = 2 };
+
     void request(const QJsonObject &command);
     void readResponse();
     void unavailable();
     void clearSocket();
     void readLogin();
     void serviceFinished(int code);
-    void setMessage(const QString &message, bool failed = false);
+    void setMessage(const QString &message, bool failed = false, Page page = Computer);
     QString configFile() const;
+    QString accountConfig(const QString &account) const;
+    void startLogin(const QString &config, const QString &hostname, QByteArray key = {});
+    void startService(const QString &action);
+    bool saveServiceSettings(const QString &account);
+    void selectAccount(const QString &account);
     QString binary(const QString &name) const;
 
     QString m_config;
     QString m_socketPath;
     QString m_state = QStringLiteral("offline");
     QString m_transport;
+    QString m_account;
     QString m_liveTransport;
     QString m_scope;
     QString m_address;
@@ -82,6 +101,8 @@ private:
     QByteArray m_request;
     QByteArray m_loginOutput;
     QUrl m_browser;
+    std::unique_ptr<QTemporaryDir> m_candidate;
+    QString m_candidateName;
     QLocalSocket m_socket;
     QProcess m_service;
     QProcess m_login;
@@ -91,9 +112,11 @@ private:
     QElapsedTimer m_starting;
     int m_paired = 0;
     int m_remaining = 0;
+    Page m_messagePage = Computer;
     bool m_inUse = false;
     bool m_failed = false;
     bool m_visible = false;
     bool m_verified = false;
     bool m_loginCanceled = false;
+    bool m_keyEnrollment = false;
 };

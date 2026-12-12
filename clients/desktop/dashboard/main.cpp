@@ -1,6 +1,7 @@
 #include "controller.hpp"
 
 #include <QGuiApplication>
+#include <QFontDatabase>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -13,6 +14,9 @@ int main(int argc, char **argv) {
     QGuiApplication::setOrganizationName(QStringLiteral("ZeroBits"));
     QGuiApplication::setApplicationName(QStringLiteral("ZDesk Dashboard"));
     QGuiApplication::setDesktopFileName(QStringLiteral("com.zerobits.zdesk.dashboard"));
+    const auto families = QFontDatabase::applicationFontFamilies(
+        QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/instrument_sans.ttf")));
+    if (!families.isEmpty()) app.setFont(QFont(families.first()));
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     DashboardController controller;

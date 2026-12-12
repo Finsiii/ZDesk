@@ -1,11 +1,27 @@
 use std::{
-    io::{IsTerminal, Write},
-    path::Path,
+    io::{IsTerminal, Read, Write},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Result, bail, ensure};
-use zdesk_core::tailscale::{HostedLogin, HostedLoginStatus};
+use zdesk_core::tailscale::{HostedLogin, HostedLoginStatus, enroll_with_auth_key};
+
+pub(super) async fn with_auth_key(config: PathBuf, hostname: String) -> Result<()> {
+    ensure!(
+        !std::io::stdin().is_terminal(),
+        "An auth key must arrive over a private input pipe"
+    );
+    event("waiting", None)?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut input = String::new();
+        std::io::stdin().take(4098).read_to_string(&mut input)?;
+        ensure!(input.len() <= 4097, "Tailscale auth key is too long");
+        enroll_with_auth_key(&config, &hostname, input.trim().to_owned())
+    })
+    .await??;
+    event("ready", None)
+}
 
 pub(super) async fn run(config: &Path, hostname: &str, json: bool) -> Result<()> {
     ensure!(

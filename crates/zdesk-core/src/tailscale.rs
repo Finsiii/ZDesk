@@ -238,9 +238,66 @@ fn persist_hosted_enrollment(path: &Path, enrollment: &Enrollment) -> Result<()>
     Ok(())
 }
 
+/// Enroll a fresh node using a hosted Tailscale auth key. The key is used
+/// during registration and only the hostname is saved to the new config.
+pub fn enroll_with_auth_key(path: &Path, hostname: &str, key: String) -> Result<()> {
+    validate_hostname(hostname)?;
+    ensure!(
+        key.starts_with("tskey-auth-")
+            && key.len() > "tskey-auth-".len()
+            && key.len() <= 4096
+            && key.bytes().all(|byte| byte.is_ascii_graphic()),
+        "Enter a Tailscale auth key (tskey-auth-…)"
+    );
+    let parent = path
+        .parent()
+        .context("Invalid Tailscale account path")?
+        .canonicalize()?;
+    let file = path.file_name().context("Invalid Tailscale account path")?;
+    let path = parent.join(file);
+    let state_dir = parent.join("tailscale-state");
+    ensure!(
+        !path.try_exists()? && !state_dir.try_exists()?,
+        "Auth-key enrollment requires a fresh account directory"
+    );
+    let enrollment = Enrollment {
+        hostname: hostname.to_owned(),
+        control_url: String::new(),
+        auth_key: key,
+    };
+    let node = Node::load_with_enrollment(&state_dir, &enrollment)?;
+    drop(node);
+    persist_hosted_enrollment(
+        &path,
+        &Enrollment {
+            auth_key: String::new(),
+            ..enrollment
+        },
+    )
+}
+
 #[cfg(test)]
 mod hosted_login_tests {
     use super::*;
+
+    #[test]
+    fn auth_key_enrollment_refuses_an_existing_account() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let config = fixture.path().join("account.json");
+        let saved = Enrollment {
+            hostname: "existing".into(),
+            control_url: String::new(),
+            auth_key: String::new(),
+        };
+        persist_hosted_enrollment(&config, &saved)?;
+
+        let result =
+            enroll_with_auth_key(&config, "new-account", ["tskey", "auth", "test"].join("-"));
+        assert!(result.unwrap_err().to_string().contains("fresh account"));
+        assert_eq!(read_enrollment(&config)?.hostname, "existing");
+        assert!(!fixture.path().join("tailscale-state").exists());
+        Ok(())
+    }
 
     #[test]
     fn hosted_login_saves_only_the_hostname_without_replacing_an_existing_file() -> Result<()> {
@@ -351,16 +408,18 @@ impl Node {
     }
 
     fn load(config_path: &Path) -> Result<Arc<Self>> {
-        let api = Api::get()?;
         let enrollment = read_enrollment(config_path)?;
-        let path = config_path.canonicalize()?;
-        let parent = path
+        let parent = config_path
             .parent()
             .context("Tailscale configuration has no parent directory")?;
-        let state_dir = parent.join("tailscale-state");
+        Self::load_with_enrollment(&parent.join("tailscale-state"), &enrollment)
+    }
+
+    fn load_with_enrollment(state_dir: &Path, enrollment: &Enrollment) -> Result<Arc<Self>> {
+        let api = Api::get()?;
         let input = CString::new(serde_json::to_vec(&StartConfig {
-            state_dir: &state_dir,
-            enrollment: &enrollment,
+            state_dir,
+            enrollment,
         })?)?;
         let mut ip = [0; 4];
         // The Go bridge consumes the JSON and the output buffer during this call.

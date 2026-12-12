@@ -10,15 +10,21 @@ ApplicationWindow {
     minimumWidth: 750
     minimumHeight: 620
     title: qsTr("ZDesk")
-    color: "#10151d"
+    color: "#10121a"
 
     property int page: 0
-    readonly property color surface: "#181f2a"
-    readonly property color edge: "#293545"
-    readonly property color ink: "#f1f5fb"
-    readonly property color secondary: "#a6b5c7"
-    readonly property color accent: "#82e0bf"
-    readonly property color attention: "#ffb3a9"
+    readonly property color navigation: "#0d0f15"
+    readonly property color surface: "#151821"
+    readonly property color raised: "#222837"
+    readonly property color edge: "#303746"
+    readonly property color outline: "#848da3"
+    readonly property color ink: "#f4f5fa"
+    readonly property color secondary: "#b3bacc"
+    readonly property color accent: "#a8b8ff"
+    readonly property color accentInk: "#14214b"
+    readonly property color selected: "#283659"
+    readonly property color selectedInk: "#dce4ff"
+    readonly property color attention: "#ffa8a6"
     readonly property bool online: host.state === "online"
     readonly property bool offline: host.state === "offline"
 
@@ -29,7 +35,7 @@ ApplicationWindow {
     palette.button: surface
     palette.buttonText: ink
     palette.highlight: accent
-    palette.highlightedText: "#10231c"
+    palette.highlightedText: accentInk
 
     onVisibleChanged: host.setVisible(visible)
     Component.onCompleted: host.setVisible(visible)
@@ -96,62 +102,73 @@ ApplicationWindow {
 
     component Heading: Label {
         color: window.ink
-        font.pixelSize: 18
+        font.pixelSize: 16
         font.weight: Font.DemiBold
         wrapMode: Text.WordWrap
     }
 
     component Body: Label {
         color: window.secondary
-        font.pixelSize: 13
+        font.pixelSize: 14
         wrapMode: Text.WordWrap
-        lineHeight: 1.28
+        lineHeight: 1.22
     }
 
-    component Panel: Rectangle {
-        color: window.surface
-        border.color: window.edge
-        radius: 16
+    component Section: Label {
+        color: window.secondary
+        font.pixelSize: 13
+        font.weight: Font.DemiBold
+    }
+
+    component Rule: Rectangle {
         Layout.fillWidth: true
+        height: 1
+        color: window.edge
+    }
+
+    component Group: Rectangle {
+        color: window.surface
+        radius: 10
+        Layout.fillWidth: true
+    }
+
+    component Sheet: Dialog {
+        modal: true
+        padding: 17
+        anchors.centerIn: Overlay.overlay
+        background: Rectangle {
+            color: window.surface
+            border.color: window.edge
+            radius: 12
+        }
     }
 
     component Action: Button {
         id: action
-        property string kind: "quiet"
-        property string iconName: ""
-        implicitHeight: 40
-        implicitWidth: label.implicitWidth + (iconName.length ? 58 : 34)
-        padding: 9
-        font.pixelSize: 13
-        font.weight: Font.DemiBold
+        property bool primary: false
+        implicitHeight: 38
+        implicitWidth: caption.implicitWidth + 26
         hoverEnabled: true
-        contentItem: RowLayout {
-            spacing: 8
-            Item { Layout.fillWidth: true }
-            Glyph {
-                visible: action.iconName.length > 0
-                name: action.iconName
-                tint: label.color
-                Layout.preferredWidth: 16
-                Layout.preferredHeight: 16
-            }
-            Label {
-                id: label
-                text: action.text
-                font: action.font
-                color: action.kind === "primary" ? "#10271f" : window.ink
-                elide: Text.ElideRight
-            }
-            Item { Layout.fillWidth: true }
+        font.pixelSize: 14
+        font.weight: Font.DemiBold
+        padding: 8
+        contentItem: Label {
+            id: caption
+            text: action.text
+            font: action.font
+            color: action.primary ? window.accentInk : window.accent
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+            opacity: action.enabled ? 1 : 0.44
         }
         background: Rectangle {
-            radius: 9
-            color: action.kind === "primary"
-                ? (action.down ? "#6bc6a5" : action.hovered ? "#a0ecd1" : window.accent)
-                : (action.down ? "#2a3748" : action.hovered ? "#263242" : "#202a38")
-            border.color: action.activeFocus ? window.accent : action.kind === "primary" ? color : "#344459"
-            border.width: action.activeFocus ? 2 : 1
-            opacity: action.enabled ? 1 : 0.42
+            radius: 8
+            color: action.primary
+                ? (action.down ? "#94a5eb" : action.hovered ? "#bac7ff" : window.accent)
+                : (action.down ? "#343f58" : action.hovered ? window.raised : "transparent")
+            border.color: action.activeFocus ? (action.primary ? window.accentInk : window.accent) : "transparent"
+            opacity: action.enabled ? 1 : 0.4
         }
     }
 
@@ -160,52 +177,99 @@ ApplicationWindow {
         required property string symbol
         required property int index
         Layout.fillWidth: true
-        implicitHeight: 45
+        implicitHeight: 43
         hoverEnabled: true
         checkable: true
         checked: window.page === index
         onClicked: window.page = index
+        leftPadding: 12
         contentItem: RowLayout {
-            spacing: 11
-            Glyph { name: nav.symbol; tint: nav.checked ? window.accent : window.secondary }
+            spacing: 10
+            Glyph { name: nav.symbol; tint: nav.checked ? window.selectedInk : window.secondary }
             Label {
                 text: nav.text
-                color: nav.checked ? window.ink : window.secondary
-                font.pixelSize: 13
+                color: nav.checked ? window.selectedInk : window.secondary
+                font.pixelSize: 14
                 font.weight: nav.checked ? Font.DemiBold : Font.Medium
                 Layout.fillWidth: true
             }
         }
         background: Rectangle {
-            radius: 9
-            color: nav.checked ? "#253142" : nav.hovered ? "#202a38" : "transparent"
-            border.color: nav.activeFocus ? window.accent : nav.checked ? "#344459" : "transparent"
+            radius: 8
+            color: nav.checked ? window.selected : nav.hovered ? window.raised : "transparent"
+            border.color: nav.activeFocus ? window.accent : "transparent"
         }
-        leftPadding: 13
     }
 
     component Option: CheckBox {
-        font.pixelSize: 13
-        palette.windowText: window.ink
-        palette.text: window.ink
-        palette.highlight: window.accent
-        palette.highlightedText: "#10271f"
-        spacing: 9
+        id: option
+        font.pixelSize: 14
+        implicitHeight: 32
+        leftPadding: 0
+        spacing: 8
+        indicator: Rectangle {
+            x: option.leftPadding
+            y: Math.round((option.height - height) / 2)
+            width: 18
+            height: 18
+            radius: 4
+            color: option.checked ? window.accent : "transparent"
+            border.color: option.checked || option.activeFocus ? window.accent : window.outline
+            Text {
+                anchors.centerIn: parent
+                text: "✓"
+                font.pixelSize: 13
+                font.weight: Font.Bold
+                color: window.accentInk
+                visible: option.checked
+            }
+        }
+        contentItem: Label {
+            text: option.text
+            font: option.font
+            color: window.ink
+            verticalAlignment: Text.AlignVCenter
+            leftPadding: option.indicator.width + option.spacing
+        }
     }
 
     component Choice: ComboBox {
         id: choice
-        implicitHeight: 41
-        font.pixelSize: 13
+        implicitHeight: 38
+        font.pixelSize: 14
         palette.buttonText: window.ink
         palette.window: window.surface
         palette.text: window.ink
-        palette.highlight: "#30435a"
+        palette.highlight: window.selected
+        palette.button: window.raised
         background: Rectangle {
-            radius: 9
-            color: "#202a38"
-            border.color: choice.activeFocus ? window.accent : "#344459"
-            opacity: choice.enabled ? 1 : 0.6
+            radius: 8
+            color: window.raised
+            border.color: choice.activeFocus ? window.accent : window.edge
+            opacity: choice.enabled ? 1 : 0.65
+        }
+        indicator: Label {
+            x: parent.width - width - 11
+            anchors.verticalCenter: parent.verticalCenter
+            text: "⌄"
+            font.pixelSize: 17
+            color: window.secondary
+        }
+    }
+
+    component Field: TextField {
+        id: field
+        implicitHeight: 42
+        font.pixelSize: 14
+        color: window.ink
+        placeholderTextColor: window.secondary
+        selectByMouse: true
+        leftPadding: 12
+        rightPadding: 12
+        background: Rectangle {
+            radius: 8
+            color: window.raised
+            border.color: field.activeFocus ? window.accent : window.edge
         }
     }
 
@@ -214,48 +278,43 @@ ApplicationWindow {
         spacing: 0
 
         Rectangle {
-            color: "#151c26"
-            Layout.preferredWidth: window.width < 880 ? 171 : 210
+            color: window.navigation
+            Layout.preferredWidth: window.width < 860 ? 166 : 190
             Layout.fillHeight: true
-
             Rectangle { width: 1; height: parent.height; anchors.right: parent.right; color: window.edge }
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 17
-                spacing: 7
-
+                anchors.margins: 14
+                spacing: 5
                 RowLayout {
-                    Layout.topMargin: 12
-                    Layout.bottomMargin: 26
-                    spacing: 11
+                    Layout.topMargin: 11
+                    Layout.bottomMargin: 21
+                    spacing: 10
                     Rectangle {
-                        Layout.preferredWidth: 35
-                        Layout.preferredHeight: 35
-                        radius: 10
-                        color: window.accent
-                        Glyph { anchors.centerIn: parent; name: "host"; tint: "#113126" }
+                        Layout.preferredWidth: 32
+                        Layout.preferredHeight: 32
+                        radius: 9
+                        color: window.selected
+                        Glyph { anchors.centerIn: parent; name: "host"; tint: window.selectedInk }
                     }
-                    Heading { text: "ZDesk"; font.pixelSize: 22 }
+                    Heading { text: "ZDesk"; font.pixelSize: 23 }
                 }
-
                 Nav { index: 0; text: qsTr("This computer"); symbol: "host" }
                 Nav { index: 1; text: qsTr("Devices"); symbol: "devices" }
                 Nav { index: 2; text: qsTr("Tailscale"); symbol: "network" }
-
                 Item { Layout.fillHeight: true }
-                Rectangle { Layout.fillWidth: true; height: 1; color: window.edge }
+                Rule {}
                 RowLayout {
-                    Layout.topMargin: 7
-                    Layout.bottomMargin: 3
-                    spacing: 8
+                    Layout.margins: 7
+                    spacing: 7
                     Rectangle {
-                        width: 8; height: 8; radius: 4
-                        color: window.online ? window.accent : "#728499"
+                        width: 7; height: 7; radius: 4
+                        color: window.online ? window.accent : window.outline
                     }
                     Body {
                         text: window.online ? qsTr("Host online") : window.offline ? qsTr("Host offline") : qsTr("Host busy")
-                        color: window.secondary
+                        font.pixelSize: 13
                     }
                 }
             }
@@ -270,114 +329,94 @@ ApplicationWindow {
 
             Item {
                 implicitWidth: scroll.availableWidth
-                implicitHeight: content.implicitHeight + 58
+                implicitHeight: content.implicitHeight + 52
 
                 ColumnLayout {
                     id: content
-                    width: Math.min(parent.width - 54, 1010)
-                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.min(parent.width - 56, 820)
+                    x: Math.min(36, (parent.width - width) / 2)
                     y: 27
-                    spacing: 17
+                    spacing: 18
 
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.bottomMargin: 4
-                        spacing: 13
-                        ColumnLayout {
+                        Layout.bottomMargin: 3
+                        Heading {
                             Layout.fillWidth: true
-                            spacing: 3
-                            Heading {
-                                text: window.page === 0 ? qsTr("This computer") : window.page === 1 ? qsTr("Devices") : qsTr("Tailscale")
-                                font.pixelSize: 34
-                            }
-                            Body {
-                                text: window.page === 0 ? qsTr("Manage access to your Linux desktop.")
-                                    : window.page === 1 ? qsTr("Connect to a computer or check who can access this one.")
-                                    : qsTr("Use your tailnet to connect across networks.")
-                                Layout.fillWidth: true
-                            }
+                            text: window.page === 0 ? qsTr("This computer") : window.page === 1 ? qsTr("Devices") : qsTr("Tailscale")
+                            font.pixelSize: 30
                         }
                         Action {
                             visible: window.page === 0
                             text: qsTr("Refresh")
-                            iconName: "refresh"
                             onClicked: host.refresh()
+                        }
+                        Action {
+                            visible: window.page === 2
+                            text: qsTr("Add account")
+                            primary: true
+                            enabled: !host.loginBusy && (window.online || window.offline)
+                            onClicked: {
+                                accountDialog.method = 0
+                                accountName.clear()
+                                authKey.clear()
+                                accountDialog.open()
+                            }
                         }
                     }
 
-                    Panel {
-                        visible: host.message.length > 0
-                        color: host.failed ? "#33262e" : "#1a2f31"
-                        border.color: host.failed ? "#65454e" : "#315052"
-                        implicitHeight: statusText.implicitHeight + 20
-                        Body {
-                            id: statusText
-                            anchors.verticalCenter: parent.verticalCenter
-                            x: 14
-                            width: parent.width - 28
-                            text: host.message
-                            color: host.failed ? window.attention : "#bce8d7"
-                            Accessible.role: Accessible.AlertMessage
-                        }
+                    Body {
+                        visible: host.message.length > 0 && host.messagePage === window.page
+                        Layout.fillWidth: true
+                        text: host.message
+                        color: host.failed ? window.attention : window.secondary
+                        Accessible.role: Accessible.AlertMessage
                     }
 
                     ColumnLayout {
                         visible: window.page === 0
                         Layout.fillWidth: true
                         spacing: 17
-
-                        Panel {
-                            implicitHeight: hostStatus.implicitHeight + 34
+                        Group {
+                            implicitHeight: hostSettings.implicitHeight + 28
                             ColumnLayout {
-                                id: hostStatus
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.margins: 18
-                                y: 16
-                                spacing: 14
-
+                                id: hostSettings
+                                x: 16
+                                y: 14
+                                width: parent.width - 32
+                                spacing: 13
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 12
-                                    Rectangle {
-                                        Layout.preferredWidth: 44
-                                        Layout.preferredHeight: 44
-                                        radius: 10
-                                        color: window.online ? "#213d38" : "#273243"
-                                        Glyph { anchors.centerIn: parent; name: "host"; tint: window.online ? window.accent : window.secondary }
-                                    }
                                     ColumnLayout {
-                                        spacing: 2
                                         Layout.fillWidth: true
+                                        spacing: 3
                                         Heading {
                                             text: window.online ? qsTr("Host running") : window.offline ? qsTr("Host stopped")
                                                 : host.state === "starting" ? qsTr("Starting host…") : qsTr("Stopping host…")
                                         }
                                         Body {
                                             Layout.fillWidth: true
-                                            text: window.online
-                                                ? (host.address + (host.inUse ? qsTr("  ·  Session in progress") : qsTr("  ·  Ready for a connection")))
-                                                : qsTr("Start the host to connect from your phone.")
+                                            visible: window.online
+                                            text: host.address + (host.inUse ? qsTr(" · Session active") : "")
                                         }
                                     }
                                     Action {
                                         text: window.online ? qsTr("Stop host") : qsTr("Start host")
-                                        kind: window.online ? "quiet" : "primary"
+                                        primary: !window.online
                                         enabled: (window.online || window.offline) && !host.loginBusy
                                         onClicked: window.online ? stopDialog.open() : host.start()
                                     }
                                 }
-
-                                Rectangle { height: 1; color: window.edge; Layout.fillWidth: true }
+                                Rule {}
                                 RowLayout {
+                                    spacing: 12
                                     Layout.fillWidth: true
-                                    spacing: 16
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         spacing: 5
-                                        Body { text: qsTr("Connection"); color: window.ink }
+                                        Section { text: qsTr("Connection") }
                                         Choice {
-                                            id: transport
                                             Layout.fillWidth: true
                                             enabled: window.offline
                                             model: [qsTr("Local network"), qsTr("Tailscale")]
@@ -389,7 +428,7 @@ ApplicationWindow {
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         spacing: 5
-                                        Body { text: qsTr("Files access"); color: window.ink }
+                                        Section { text: qsTr("Files access") }
                                         Choice {
                                             Layout.fillWidth: true
                                             enabled: window.offline
@@ -403,191 +442,151 @@ ApplicationWindow {
                                 Body {
                                     visible: window.online && host.fileRoot.length > 0
                                     Layout.fillWidth: true
-                                    text: qsTr("Active file root  %1").arg(host.fileRoot)
+                                    text: qsTr("Shared path  %1").arg(host.fileRoot)
                                 }
                             }
                         }
 
-                        Panel {
-                            implicitHeight: Math.max(pairControls.implicitHeight, qrTile.implicitHeight) + 34
-                            RowLayout {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.margins: 18
-                                y: 16
-                                spacing: 24
-                                ColumnLayout {
-                                    id: pairControls
+                        Group {
+                            implicitHeight: pairSettings.implicitHeight + 28
+                            ColumnLayout {
+                                id: pairSettings
+                                x: 16
+                                y: 14
+                                width: parent.width - 32
+                                spacing: 9
+                                Heading { text: qsTr("Pair a phone") }
+                                GridLayout {
                                     Layout.fillWidth: true
-                                    spacing: 6
-                                    Heading { text: qsTr("Pair a phone") }
-                                    Body {
-                                        Layout.fillWidth: true
-                                        text: qsTr("Choose what this device can access, then scan in ZDesk on Android.")
-                                    }
-                                    Option { id: control; text: qsTr("Keyboard and pointer"); checked: true }
-                                    Option { id: metrics; text: qsTr("System metrics"); checked: true }
-                                    Option { id: files; text: qsTr("Read files"); checked: false }
-                                    Option { id: terminal; text: qsTr("Remote terminal"); checked: false }
-                                    Body {
-                                        visible: terminal.checked
-                                        Layout.fillWidth: true
-                                        text: qsTr("Terminal commands run as your Linux user.")
-                                    }
-                                    RowLayout {
-                                        spacing: 8
-                                        Layout.topMargin: 5
-                                        Action {
-                                            text: host.qr.length > 0 ? qsTr("New QR") : qsTr("Show pairing QR")
-                                            kind: "primary"
-                                            iconName: "qr"
-                                            enabled: window.online
-                                            onClicked: host.pair(control.checked, metrics.checked, files.checked, terminal.checked)
-                                        }
-                                        Action {
-                                            visible: host.qr.length > 0
-                                            text: qsTr("Cancel QR")
-                                            onClicked: host.cancelPairing()
-                                        }
-                                    }
+                                    columns: 2
+                                    rowSpacing: 3
+                                    columnSpacing: 18
+                                    Option { id: control; text: qsTr("Keyboard and pointer"); checked: true; Layout.fillWidth: true }
+                                    Option { id: metrics; text: qsTr("System metrics"); checked: true; Layout.fillWidth: true }
+                                    Option { id: files; text: qsTr("Read files"); Layout.fillWidth: true }
+                                    Option { id: terminal; text: qsTr("Remote terminal"); Layout.fillWidth: true }
                                 }
+                                Body {
+                                    visible: terminal.checked
+                                    Layout.fillWidth: true
+                                    text: qsTr("Terminal commands run as your Linux user.")
+                                }
+                                Action {
+                                    Layout.alignment: Qt.AlignRight
+                                    text: qsTr("Show pairing QR")
+                                    primary: true
+                                    enabled: window.online
+                                    onClicked: host.pair(control.checked, metrics.checked, files.checked, terminal.checked)
+                                }
+                            }
+                        }
+                    }
 
-                                Rectangle {
-                                    id: qrTile
-                                    Layout.alignment: Qt.AlignVCenter
-                                    Layout.preferredWidth: window.width < 890 ? 164 : 223
-                                    implicitHeight: width
-                                    radius: 13
-                                    color: "#141b25"
-                                    border.color: window.edge
-                                    ColumnLayout {
-                                        anchors.centerIn: parent
-                                        width: parent.width - 20
-                                        spacing: 8
-                                        Glyph {
-                                            name: "qr"
-                                            Layout.alignment: Qt.AlignHCenter
-                                            Layout.preferredWidth: 34
-                                            Layout.preferredHeight: 34
-                                        }
-                                        Body {
-                                            text: qsTr("One scan per invite")
-                                            horizontalAlignment: Text.AlignHCenter
-                                            Layout.fillWidth: true
-                                        }
-                                    }
-                                }
+                    Group {
+                        visible: window.page === 1
+                        implicitHeight: devices.implicitHeight + 28
+                        ColumnLayout {
+                            id: devices
+                            x: 16; y: 14
+                            width: parent.width - 32
+                            spacing: 13
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Heading { text: qsTr("Connect to a desktop"); Layout.fillWidth: true }
+                                Action { text: qsTr("Open client"); primary: true; onClicked: host.openClient() }
+                            }
+                            Rule {}
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Heading { text: qsTr("Paired devices"); Layout.fillWidth: true }
+                                Body { text: window.online ? String(host.paired) : qsTr("Host offline") }
                             }
                         }
                     }
 
                     ColumnLayout {
-                        visible: window.page === 1
-                        Layout.fillWidth: true
-                        spacing: 17
-
-                        Panel {
-                            implicitHeight: outgoing.implicitHeight + 42
-                            ColumnLayout {
-                                id: outgoing
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.margins: 20
-                                y: 20
-                                spacing: 10
-                                Heading { text: qsTr("Connect to a desktop") }
-                                Body {
-                                    text: qsTr("Open the native desktop client to view or control another ZDesk host.")
-                                    Layout.fillWidth: true
-                                }
-                                Action {
-                                    text: qsTr("Open desktop client")
-                                    kind: "primary"
-                                    iconName: "outgoing"
-                                    onClicked: host.openClient()
-                                }
-                            }
-                        }
-
-                        Panel {
-                            implicitHeight: trusted.implicitHeight + 42
-                            ColumnLayout {
-                                id: trusted
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.margins: 20
-                                y: 20
-                                spacing: 8
-                                Heading { text: qsTr("Paired with this computer") }
-                                Body {
-                                    Layout.fillWidth: true
-                                    text: window.online
-                                        ? (host.paired === 1 ? qsTr("1 paired device") : qsTr("%1 paired devices").arg(host.paired))
-                                        : qsTr("Start the host to check the paired device count.")
-                                }
-                                Action { text: qsTr("Go to host controls"); onClicked: window.page = 0 }
-                            }
-                        }
-                    }
-
-                    Panel {
                         visible: window.page === 2
-                        implicitHeight: tailscale.implicitHeight + 42
+                        Layout.fillWidth: true
+                        spacing: 12
 
-                        ColumnLayout {
-                            id: tailscale
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.margins: 20
-                            y: 20
-                            spacing: 12
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Rectangle {
+                                width: 7; height: 7; radius: 4
+                                color: window.online && host.transport === "tailnet" ? window.accent : window.outline
+                            }
+                            Body { text: host.auth; Layout.fillWidth: true }
+                            Action {
+                                visible: window.offline && host.accounts.length > 0 && !host.loginBusy
+                                text: qsTr("Check sign-in")
+                                onClicked: host.signIn()
+                            }
+                        }
 
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 12
-                                Rectangle {
-                                    Layout.preferredWidth: 47
-                                    Layout.preferredHeight: 47
-                                    radius: 10
-                                    color: "#213d38"
-                                    Glyph { anchors.centerIn: parent; name: "network"; tint: window.accent }
-                                }
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 3
-                                    Heading { text: host.auth }
-                                    Body {
+                        Group {
+                            visible: host.accounts.length > 0
+                            implicitHeight: accountList.implicitHeight
+                            ColumnLayout {
+                                id: accountList
+                                width: parent.width
+                                spacing: 0
+                                Repeater {
+                                    model: host.accounts
+                                    delegate: ColumnLayout {
+                                        required property var modelData
+                                        required property int index
                                         Layout.fillWidth: true
-                                        text: qsTr("Sign in to the same tailnet you use on your phone.")
+                                        spacing: 0
+                                        Rule { visible: index > 0; Layout.leftMargin: 16; Layout.rightMargin: 16 }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 16
+                                            Layout.rightMargin: 12
+                                            Layout.minimumHeight: 57
+                                            spacing: 10
+                                            Glyph { name: "network"; tint: modelData.id === host.account ? window.accent : window.secondary }
+                                            Heading {
+                                                Layout.fillWidth: true
+                                                text: modelData.name
+                                            }
+                                            Body {
+                                                visible: modelData.id === host.account
+                                                text: qsTr("Selected")
+                                            }
+                                            Action {
+                                                visible: modelData.id !== host.account
+                                                enabled: !host.loginBusy && (window.online || window.offline)
+                                                text: qsTr("Use account")
+                                                onClicked: {
+                                                    if (window.online && host.transport === "tailnet") {
+                                                        switchDialog.targetId = modelData.id
+                                                        switchDialog.targetName = modelData.name
+                                                        switchDialog.open()
+                                                    } else {
+                                                        host.useAccount(modelData.id)
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            Rectangle { height: 1; Layout.fillWidth: true; color: window.edge }
-                            RowLayout {
-                                Action {
-                                    visible: !host.loginBusy
-                                    enabled: window.offline
-                                    text: qsTr("Check or sign in")
-                                    kind: "primary"
-                                    onClicked: host.signIn()
-                                }
-                                Action {
-                                    visible: host.browserReady
-                                    text: qsTr("Open browser")
-                                    kind: "primary"
-                                    onClicked: host.openBrowser()
-                                }
-                                Action {
-                                    visible: host.loginBusy
-                                    text: qsTr("Cancel sign-in")
-                                    onClicked: host.cancelSignIn()
-                                }
-                            }
+                        }
+
+                        RowLayout {
+                            visible: host.loginBusy
+                            Layout.fillWidth: true
                             Body {
                                 Layout.fillWidth: true
-                                visible: !window.offline
-                                text: qsTr("Stop the host to check or renew sign-in.")
+                                text: host.browserReady ? qsTr("Waiting for browser approval…") : qsTr("Checking authorization…")
                             }
+                            Action {
+                                visible: host.browserReady
+                                text: qsTr("Open browser")
+                                onClicked: host.openBrowser()
+                            }
+                            Action { text: qsTr("Cancel"); onClicked: host.cancelSignIn() }
                         }
                     }
                 }
@@ -595,13 +594,102 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    Sheet {
+        id: accountDialog
+        property int method: 0
+        title: qsTr("Add Tailscale account")
+        width: Math.min(window.width - 56, 437)
+        onClosed: authKey.clear()
+        contentItem: ColumnLayout {
+            spacing: 13
+            RowLayout {
+                Layout.fillWidth: true
+                Action {
+                    text: qsTr("Browser")
+                    primary: accountDialog.method === 0
+                    onClicked: {
+                        accountDialog.method = 0
+                        authKey.clear()
+                    }
+                }
+                Action {
+                    text: qsTr("Auth key")
+                    primary: accountDialog.method === 1
+                    onClicked: {
+                        accountDialog.method = 1
+                        authKey.forceActiveFocus()
+                    }
+                }
+                Item { Layout.fillWidth: true }
+            }
+            Field {
+                id: accountName
+                Layout.fillWidth: true
+                placeholderText: qsTr("Account name (optional)")
+                maximumLength: 48
+                Accessible.name: qsTr("Account name")
+            }
+            Field {
+                id: authKey
+                Layout.fillWidth: true
+                visible: accountDialog.method === 1
+                placeholderText: qsTr("tskey-auth-…")
+                echoMode: TextInput.Password
+                maximumLength: 4096
+                inputMethodHints: Qt.ImhHiddenText | Qt.ImhNoPredictiveText
+                Accessible.name: qsTr("Tailscale auth key")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Action { text: qsTr("Cancel"); onClicked: accountDialog.close() }
+                Action {
+                    primary: true
+                    text: accountDialog.method === 0 ? qsTr("Continue in browser") : qsTr("Use auth key")
+                    enabled: accountDialog.method === 0
+                        || (authKey.text.trim().startsWith("tskey-auth-") && authKey.text.trim().length > 11)
+                    onClicked: {
+                        host.addAccount(accountName.text, authKey.text, accountDialog.method === 1)
+                        authKey.clear()
+                        accountDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Sheet {
+        id: switchDialog
+        property string targetId
+        property string targetName
+        title: qsTr("Switch Tailscale account?")
+        width: 368
+        contentItem: ColumnLayout {
+            spacing: 14
+            Body {
+                Layout.fillWidth: true
+                text: qsTr("The host restarts with %1. Active sessions will disconnect.").arg(switchDialog.targetName)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Action { text: qsTr("Cancel"); onClicked: switchDialog.close() }
+                Action {
+                    text: qsTr("Switch account")
+                    primary: true
+                    onClicked: {
+                        host.useAccount(switchDialog.targetId)
+                        switchDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Sheet {
         id: pairingDialog
         title: qsTr("Scan with ZDesk")
-        modal: true
         width: Math.min(window.width - 56, 492)
-        padding: 18
-        anchors.centerIn: Overlay.overlay
         closePolicy: Popup.CloseOnEscape
         onClosed: {
             if (host.qr.length > 0 && host.state === "online")
@@ -609,16 +697,11 @@ ApplicationWindow {
         }
         contentItem: ColumnLayout {
             spacing: 10
-            Layout.fillWidth: true
-            Body {
-                text: qsTr("Open ZDesk on Android and choose Scan QR.")
-                Layout.fillWidth: true
-            }
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(window.height - 170, width)
+                Layout.preferredHeight: Math.min(window.height - 164, width)
                 color: "#ffffff"
-                radius: 10
+                radius: 8
                 Image {
                     property int modules: Math.max(1, Math.round(sourceSize.width / 6))
                     anchors.centerIn: parent
@@ -644,11 +727,9 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    Sheet {
         id: stopDialog
         title: qsTr("Stop this host?")
-        modal: true
-        anchors.centerIn: Overlay.overlay
         width: 350
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAccepted: host.stop()

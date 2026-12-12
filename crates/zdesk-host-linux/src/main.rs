@@ -76,6 +76,9 @@ enum Command {
         /// Write sign-in events as JSON lines for a local application.
         #[arg(long)]
         json: bool,
+        /// Read a Tailscale auth key over stdin to enroll a new account.
+        #[arg(long, requires = "json")]
+        auth_key_stdin: bool,
     },
     Serve(Box<Serve>),
 }
@@ -182,8 +185,13 @@ async fn main() -> Result<()> {
             config,
             hostname,
             json,
+            auth_key_stdin,
         } => {
-            enroll::run(&config, &hostname, json).await?;
+            if auth_key_stdin {
+                enroll::with_auth_key(config, hostname).await?;
+            } else {
+                enroll::run(&config, &hostname, json).await?;
+            }
         }
         Command::Probe { x11_display } => {
             gstreamer::init()?;
