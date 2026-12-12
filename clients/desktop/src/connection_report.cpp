@@ -24,6 +24,9 @@ QString connectionReport(const QJsonObject &details, QStringView decoder) {
     if (route == QStringLiteral("lan")) lines << tr("LAN session");
     if (route == QStringLiteral("direct")) lines << tr("Direct Internet session");
     if (route == QStringLiteral("relay")) lines << tr("TURN relay session");
+    const auto provider = details.value(QStringLiteral("provider")).toString();
+    if (provider == QStringLiteral("native_lan")) lines << tr("Networking provider · Native LAN");
+    if (provider == QStringLiteral("rendezvous")) lines << tr("Networking provider · ZDesk rendezvous");
     const auto connectMs = details.value(QStringLiteral("connect_ms")).toInteger();
     if (connectMs > 0) lines << tr("Connection setup · %1 ms").arg(connectMs);
     const auto rtt = details.value(QStringLiteral("rtt_us")).toInteger();

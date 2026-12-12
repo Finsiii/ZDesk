@@ -23,7 +23,10 @@ use zdesk_core::{
     rtc::{AudioPacket, ClientProfile, ClientSession, ConnectionType, Frame},
 };
 
-use crate::workspace;
+use crate::{
+    connection::{Provider, Selection},
+    workspace,
+};
 
 const MAX_SESSIONS: usize = 4;
 const MAX_DECODER_WAIT: Duration = Duration::from_millis(40);
@@ -54,6 +57,7 @@ enum State {
 
 pub(crate) struct Session {
     state: Mutex<State>,
+    provider: Provider,
     frames: Mutex<Receiver<Frame>>,
     audio: Mutex<Receiver<AudioPacket>>,
     audio_stalled: AtomicBool,
@@ -128,20 +132,21 @@ pub(crate) fn endpoint(
     identity: &Path,
     address: &str,
     profile: &str,
-) -> Result<(Identity, SocketAddr, String)> {
+    selection: Selection,
+) -> Result<(Identity, SocketAddr, String, Provider)> {
+    let provider = Provider::select(selection, profile)?;
     let address: SocketAddr = address
         .trim()
         .parse()
         .context("Enter a numeric IP address and port")?;
     let profile = profile.trim();
-    let internet = profile.starts_with('{');
-    if internet {
+    if provider == Provider::Rendezvous {
         ClientProfile::parse(profile)?.internet.pin()?;
     } else {
         decode_certificate(profile).context("Invalid host certificate")?;
     }
     let identity = Identity::load_or_generate(identity).context("Open device identity")?;
-    Ok((identity, address, profile.to_owned()))
+    Ok((identity, address, profile.to_owned(), provider))
 }
 
 pub(crate) fn runtime() -> Result<&'static Runtime> {
@@ -156,9 +161,14 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
     RUNTIME.get().context("Network runtime unavailable")
 }
 
-pub(crate) fn open(identity: &Path, address: &str, profile: &str) -> Result<i64> {
-    let (identity, address, profile) = endpoint(identity, address, profile)?;
-    let internet = profile.starts_with('{');
+pub(crate) fn open(
+    identity: &Path,
+    address: &str,
+    profile: &str,
+    selection: Selection,
+) -> Result<i64> {
+    let (identity, address, profile, provider) = endpoint(identity, address, profile, selection)?;
+    let internet = provider == Provider::Rendezvous;
     let runtime = runtime()?;
     let (stop, mut stopped) = watch::channel(false);
     let (input, mut events) = mpsc::channel(64);
@@ -166,6 +176,7 @@ pub(crate) fn open(identity: &Path, address: &str, profile: &str) -> Result<i64>
     let (audio_output, audio) = sync_channel(6);
     let session = Arc::new(Session {
         state: Mutex::new(State::Connecting),
+        provider,
         frames: Mutex::new(frames),
         audio: Mutex::new(audio),
         audio_stalled: AtomicBool::new(false),
@@ -344,6 +355,7 @@ impl Session {
     pub(crate) fn details(&self) -> Option<String> {
         let state = self.state.lock().ok()?;
         let mut details = serde_json::to_value(&*state).ok()?;
+        details["provider"] = serde_json::to_value(self.provider).ok()?;
         if let State::Connected { host_stats, .. } = &*state
             && let Some(stats) = host_stats.borrow().as_ref()
         {

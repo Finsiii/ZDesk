@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use zdesk_core::identity::Identity;
 
-use crate::{session, workspace};
+use crate::{connection::Selection, session, workspace};
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zdesk_identity(path: *const c_char, out: *mut u8, capacity: usize) -> i32 {
@@ -32,7 +32,17 @@ pub unsafe extern "C" fn zdesk_open(
     out: *mut u8,
     capacity: usize,
 ) -> i64 {
-    unsafe { open_session(path, address, pin, out, capacity, session::open) }
+    unsafe {
+        open_session(
+            path,
+            address,
+            pin,
+            out,
+            capacity,
+            session::open,
+            Selection::Imported,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -43,7 +53,17 @@ pub unsafe extern "C" fn zdesk_open_workspace(
     out: *mut u8,
     capacity: usize,
 ) -> i64 {
-    unsafe { open_session(path, address, pin, out, capacity, workspace::open) }
+    unsafe {
+        open_session(
+            path,
+            address,
+            pin,
+            out,
+            capacity,
+            workspace::open,
+            Selection::Imported,
+        )
+    }
 }
 
 unsafe fn open_session(
@@ -52,13 +72,14 @@ unsafe fn open_session(
     pin: *const c_char,
     out: *mut u8,
     capacity: usize,
-    open: fn(&Path, &str, &str) -> Result<i64>,
+    open: fn(&Path, &str, &str, Selection) -> Result<i64>,
+    selection: Selection,
 ) -> i64 {
     let result = (|| -> Result<i64> {
         let path = unsafe { nul_str(path) }?;
         let address = unsafe { nul_str(address) }?;
         let pin = unsafe { nul_str(pin) }?;
-        open(Path::new(path), address, pin)
+        open(Path::new(path), address, pin, selection)
     })();
     match result {
         Ok(handle) => handle,

@@ -1,3 +1,4 @@
+mod connection;
 mod session;
 mod workspace;
 

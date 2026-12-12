@@ -163,6 +163,8 @@ transport binary on Linux with `scripts/test-windows-wine.sh`.
 
 ## Internet connectivity
 
+Android exposes the connection choice on the device screen. See [ZDesk Connect](CONNECT.md) for the available providers and Tailscale feasibility.
+
 Outbound rendezvous supports direct connections and a Coturn fallback.
 `scripts/test-internet.sh direct` and `scripts/test-internet.sh relay` exercise
 those paths in an isolated network fixture. See [STATUS.md](STATUS.md) for

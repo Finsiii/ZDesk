@@ -14,16 +14,21 @@ internal data class ConnectionDetails(
     val connectMs: Long = 0,
     val rttUs: Long = 0,
     val connectionType: String = "",
+    val provider: String = "",
     val generation: Int = 0,
     val audio: Boolean = false,
     val hostStats: HostStats? = null,
     val access: WorkspaceAccess = WorkspaceAccess(),
 ) {
-    fun report(decoder: String, rendered: Long): String = buildString {
+    fun report(decoder: String, rendered: Long, videoExpected: Boolean = true): String = buildString {
         when (state) {
             "reconnecting" -> appendLine("Reconnecting")
             "failed" -> appendLine("Connection failed")
             "closed" -> appendLine("Session ended")
+        }
+        when (provider) {
+            "native_lan" -> appendLine("Provider · Native LAN")
+            "rendezvous" -> appendLine("Provider · ZDesk Internet profile")
         }
         when (connectionType) {
             "lan" -> appendLine("LAN session")
@@ -32,8 +37,11 @@ internal data class ConnectionDetails(
         }
         if (connectMs > 0) appendLine("Connection setup · $connectMs ms")
         if (rttUs > 0) appendLine("Round-trip time · ${decimal(rttUs / 1000.0)} ms")
-        if (width > 0 && height > 0) {
+        if (!videoExpected) {
+            appendLine("Workspace · No video")
+        } else if (width > 0 && height > 0) {
             appendLine()
+            appendLine("Session")
             appendLine("Video · H.264, $width × $height")
             if (decoder == "OpenH264" || androidCodecName.matches(decoder)) {
                 appendLine("Decoder · $decoder")
@@ -43,6 +51,7 @@ internal data class ConnectionDetails(
             appendLine("Rendered frames · $rendered")
         }
         appendLine()
+        if (!videoExpected) return@buildString
         if (hostStats == null) {
             appendLine("Host statistics unavailable")
         } else {
@@ -95,6 +104,7 @@ internal data class ConnectionDetails(
                 connectMs = json.optLong("connect_ms"),
                 rttUs = json.optLong("rtt_us"),
                 connectionType = json.optString("connection_type"),
+                provider = json.optString("provider"),
                 generation = json.optInt("generation"),
                 audio = json.optBoolean("audio"),
                 hostStats = json.optJSONObject("host_stats")?.let(HostStats::parse),

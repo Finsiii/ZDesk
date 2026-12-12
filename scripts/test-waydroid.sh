@@ -18,17 +18,21 @@ read_ui() {
 tap_ui() {
     local x y
     read_ui
-    read -r x y < <(python - "$fixture/view.xml" "$1" "$2" <<'PY'
+    local point
+    point="$(python - "$fixture/view.xml" "$1" "$2" <<'PY'
 import re
 import sys
 import xml.etree.ElementTree as ET
 
 root = ET.parse(sys.argv[1])
-node = next(node for node in root.iter("node") if node.get(sys.argv[2]) == sys.argv[3])
+node = next((node for node in root.iter("node") if node.get(sys.argv[2]) == sys.argv[3]), None)
+if node is None:
+    sys.exit(f"Waydroid control missing: {sys.argv[2]}={sys.argv[3]!r}")
 x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
 print((x1 + x2) // 2, (y1 + y2) // 2)
 PY
-    )
+    )" || return 1
+    read -r x y <<<"$point"
     "${adb[@]}" shell input tap "$x" "$y"
 }
 
@@ -38,6 +42,14 @@ source scripts/lib/isolated-x11.sh
 if [[ "$mode" != lan ]]; then source scripts/lib/internet-waydroid.sh; fi
 fixture_start
 test_cleanup() {
+    local status=$?
+    if (( status != 0 )) && [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+        mkdir -p "$ZDESK_TEST_ARTIFACTS"
+        if [[ -f "$fixture/view.xml" ]]; then
+            cp -- "$fixture/view.xml" "$ZDESK_TEST_ARTIFACTS/waydroid-desktop-failure.xml"
+        fi
+        "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-desktop-failure.png" || true
+    fi
     "${adb[@]}" shell am force-stop "$package" >/dev/null 2>&1 || true
     if [[ "$mode" != lan ]]; then internet_cleanup; fi
     fixture_cleanup
@@ -117,7 +129,22 @@ for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
     if [[ "${ZDESK_TEST_DOCTOR:-0}" == 1 ]]; then
         tap_ui text Options
         tap_ui text 'Connection Doctor'
-        read_ui
+        for _ in {1..5}; do
+            read_ui
+            if grep -q 'Encoder · x264enc' "$fixture/view.xml" &&
+                grep -qi "Profile · ${ZDESK_TEST_PROFILE:-fixed}" "$fixture/view.xml"; then break; fi
+            read -r x upper lower < <(python - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+screen = next(ET.parse(sys.argv[1]).iter("node"))
+left, top, right, bottom = map(int, re.findall(r"\d+", screen.get("bounds")))
+print((left + right) // 2, top + (bottom - top) // 4, top + 3 * (bottom - top) // 4)
+PY
+            )
+            "${adb[@]}" shell input swipe "$x" "$lower" "$x" "$upper" 280
+        done
         grep -q 'Encoder · x264enc' "$fixture/view.xml"
         grep -qi "Profile · ${ZDESK_TEST_PROFILE:-fixed}" "$fixture/view.xml"
         if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
@@ -128,7 +155,19 @@ for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
         printf 'Waydroid Connection Doctor displayed the authenticated host encoder and profile\n'
     fi
     if [[ "${ZDESK_WAYDROID_ROTATE:-0}" = 1 ]]; then
-        for orientation in true false; do
+        read_ui
+        initial="$(python - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = next(ET.parse(sys.argv[1]).iter("node"))
+left, top, right, bottom = map(int, re.findall(r"\d+", root.get("bounds")))
+print("true" if right - left > bottom - top else "false")
+PY
+        )"
+        if [[ "$initial" == true ]]; then other=false; else other=true; fi
+        for orientation in "$other" "$initial"; do
             "${adb[@]}" shell am start -W --activity-single-top -n "$activity" \
                 -a "$package.DEBUG_ORIENTATION" --ez landscape "$orientation" >/dev/null
             if [[ "$orientation" = true ]]; then expected=2; else expected=1; fi

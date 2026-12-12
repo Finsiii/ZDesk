@@ -7,10 +7,12 @@ import android.os.PersistableBundle
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,10 +33,16 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,10 +55,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -58,55 +71,55 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.util.Locale
 
-private enum class WorkspacePage(val title: String) {
-    Metrics("System metrics"), Files("Files"), Terminal("Terminal"), Clipboard("Clipboard"),
+internal enum class WorkspacePage(val title: String, val glyph: DeviceGlyph? = null) {
+    Terminal("Terminal", DeviceGlyph.Terminal),
+    Files("Files", DeviceGlyph.Folder),
+    Metrics("System metrics", DeviceGlyph.Pulse),
+    Clipboard("Clipboard"),
 }
 
 private const val CLIPBOARD_BYTES = 2048
 
 @Composable
 internal fun WorkspaceScreen(
-    handle: Long, details: ConnectionDetails, pickerActive: (Boolean) -> Unit, disconnect: () -> Unit,
+    handle: Long,
+    details: ConnectionDetails,
+    deviceName: String,
+    requested: WorkspacePage?,
+    pickerActive: (Boolean) -> Unit,
+    doctor: () -> Unit,
+    disconnect: () -> Unit,
 ) {
+    if (details.state != "connected") {
+        SessionWaiting(deviceName, details.state == "reconnecting", disconnect)
+        return
+    }
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    Column(
-        Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (!typing) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Workspace", style = MaterialTheme.typography.headlineSmall)
-                val route = when (details.connectionType) {
-                    "lan" -> "LAN · No video"
-                    "direct" -> "Direct · No video"
-                    "relay" -> "Relay · No video"
-                    else -> "No video"
-                }
-                Text(route, style = MaterialTheme.typography.bodySmall)
-            }
-            TextButton(onClick = disconnect) { Text("Disconnect") }
-        }
-        if (details.state != "connected") {
-            Text(if (details.state == "reconnecting") "Reconnecting workspace" else "Authenticating device")
-            return@Column
-        }
-        val available = buildList {
-            if (details.access.metrics) add(WorkspacePage.Metrics)
-            if (details.access.files) add(WorkspacePage.Files)
-            if (details.access.terminal) add(WorkspacePage.Terminal)
-            if (details.access.clipboard) add(WorkspacePage.Clipboard)
-        }
-        val firstPage = available.firstOrNull()
+    val available = buildList {
+        if (details.access.terminal) add(WorkspacePage.Terminal)
+        if (details.access.files) add(WorkspacePage.Files)
+        if (details.access.metrics) add(WorkspacePage.Metrics)
+        if (details.access.clipboard) add(WorkspacePage.Clipboard)
+    }
+    val firstPage = requested?.takeIf { it in available }
+        ?: WorkspacePage.Metrics.takeIf { it in available } ?: available.firstOrNull()
+    var page by remember(handle, firstPage) { mutableStateOf(firstPage) }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+        if (!typing) WorkspaceHeader(deviceName, details.connectionType, page, doctor, disconnect)
         if (firstPage == null) {
-            Text("The host granted no workspace permissions.")
+            Text("The host granted no workspace permissions.", Modifier.padding(16.dp))
             return@Column
         }
+        if (requested != null && requested !in available) {
+            Text("${requested.title} access was not granted by the host.", Modifier.padding(16.dp),
+                color = MaterialTheme.colorScheme.error)
+        }
+        val active = page?.takeIf { it in available } ?: firstPage
         val workspace = remember(handle) { WorkspaceState(handle) }
         DisposableEffect(workspace) { onDispose { workspace.close() } }
-        var page by remember(handle, details.access) { mutableStateOf(firstPage) }
         val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-        LaunchedEffect(workspace, page) {
-            workspace.poll(page) { text ->
+        LaunchedEffect(workspace, active) {
+            workspace.poll(active) { text ->
                 val clip = ClipData.newPlainText("ZDesk clipboard", text)
                 clip.description.extras = PersistableBundle().apply {
                     putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
@@ -114,23 +127,75 @@ internal fun WorkspaceScreen(
                 clipboard.setPrimaryClip(clip)
             }
         }
-        if (!typing) Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            for (item in available) {
-                FilterChip(selected = page == item, onClick = { page = item }, enabled = !workspace.transferring,
-                    label = { Text(item.title) })
+        Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+            when (active) {
+                WorkspacePage.Metrics -> MetricsPage(workspace.metrics)
+                WorkspacePage.Files -> FilesPage(workspace, pickerActive, Modifier.fillMaxSize())
+                WorkspacePage.Terminal -> TerminalPage(workspace, typing, Modifier.fillMaxSize())
+                WorkspacePage.Clipboard -> ClipboardPage(workspace, clipboard)
             }
         }
-        when (page) {
-            WorkspacePage.Metrics -> MetricsPage(workspace.metrics)
-            WorkspacePage.Files -> FilesPage(workspace, pickerActive, Modifier.weight(1f))
-            WorkspacePage.Terminal -> TerminalPage(workspace, typing, Modifier.weight(1f))
-            WorkspacePage.Clipboard -> ClipboardPage(workspace, clipboard)
+        if (workspace.error.isNotEmpty()) {
+            Text(workspace.error, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
         }
-        if (workspace.error.isNotEmpty()) Text(workspace.error, color = MaterialTheme.colorScheme.error)
+        if (!typing) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                windowInsets = WindowInsets(0, 0, 0, 0),
+            ) {
+                for (item in available) {
+                    NavigationBarItem(
+                        selected = active == item,
+                        onClick = { page = item },
+                        enabled = !workspace.transferring,
+                        icon = {
+                            val tint = if (active == item) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                            if (item.glyph != null) DeviceIcon(item.glyph, color = tint)
+                            else SessionIcon(SessionGlyph.Clipboard, tint = tint)
+                        },
+                        label = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun WorkspaceHeader(
+    name: String, connectionType: String, page: WorkspacePage?, doctor: () -> Unit, disconnect: () -> Unit,
+) {
+    val route = when (connectionType) {
+        "lan" -> "LAN · No video"
+        "direct" -> "Direct · No video"
+        "relay" -> "Relay · No video"
+        else -> "No video"
+    }
+    var menu by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+        DeviceIconButton(DeviceGlyph.Arrow, "Disconnect from $name", disconnect)
+        Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+            Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (page != null) Text(page.title, style = MaterialTheme.typography.bodySmall)
+            Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Box {
+            SessionIconButton(SessionGlyph.More, "Workspace options") { menu = true }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text("Connection Doctor") },
+                    onClick = { menu = false; doctor() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Disconnect") },
+                    onClick = { menu = false; disconnect() },
+                )
+            }
+        }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 @Composable
@@ -199,6 +264,8 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
     var action by remember { mutableStateOf<FileAction?>(null) }
     var uploadParent by remember { mutableStateOf<String?>(null) }
     var downloadChoice by remember { mutableStateOf<DownloadChoice?>(null) }
+    var filtering by remember(workspace.path) { mutableStateOf(false) }
+    var query by remember(workspace.path) { mutableStateOf("") }
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { source ->
         pickerActive(false)
         val parent = uploadParent
@@ -226,9 +293,34 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
             workspace.error = "No document picker is available."
         }
     }
-    Column(modifier.fillMaxWidth()) {
-        Text(if (workspace.path.isEmpty()) "Workspace files" else "/${workspace.path}", maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+    val breadcrumbs: @Composable (Modifier) -> Unit = { pathModifier ->
+        Row(pathModifier, verticalAlignment = Alignment.CenterVertically) {
+            val segments = remember(workspace.path) { workspace.path.split('/').filter(String::isNotEmpty) }
+            Row(
+                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val inFolder = workspace.path.isNotEmpty()
+                TextButton(enabled = inFolder && !workspace.transferring, onClick = { workspace.list("") }) {
+                    SessionIcon(SessionGlyph.Home)
+                    Text("  Files")
+                }
+                for ((index, segment) in segments.withIndex()) {
+                    Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(
+                        enabled = !workspace.transferring && index < segments.lastIndex,
+                        onClick = { workspace.list(segments.take(index + 1).joinToString("/")) },
+                    ) { Text(segment, maxLines = 1) }
+                }
+            }
+            DeviceIconButton(DeviceGlyph.Search, if (filtering) "Close file search" else "Search files") {
+                filtering = !filtering
+                if (!filtering) query = ""
+            }
+        }
+    }
+    val actions: @Composable (Modifier) -> Unit = { actionsModifier ->
+        Row(actionsModifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
             TextButton(enabled = !workspace.transferring && workspace.path.isNotEmpty(), onClick = {
                 workspace.list(workspace.path.substringBeforeLast('/', ""))
             }) { Text("Up") }
@@ -239,69 +331,121 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
                 launchPicker { uploadPicker.launch(arrayOf("*/*")) }
             }) { Text("Upload") }
         }
-        LazyColumn(Modifier.weight(1f)) {
-            items(workspace.entries) { entry ->
-                val active = entry == selected
-                Column(Modifier.fillMaxWidth().clickable { selected = entry }.padding(vertical = 8.dp)) {
-                    Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                    Text(if (entry.directory) "Folder" else "${entry.size} bytes",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    val shortScreen = LocalConfiguration.current.screenHeightDp < 560
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val inlineControls = maxWidth >= 650.dp && shortScreen
+        Column(Modifier.fillMaxSize()) {
+            if (inlineControls) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    breadcrumbs(Modifier.weight(1f))
+                    actions(Modifier)
+                }
+            } else {
+                breadcrumbs(Modifier.fillMaxWidth())
+                actions(Modifier.fillMaxWidth())
+            }
+            if (filtering) {
+                OutlinedTextField(
+                    query, { value ->
+                        query = value.take(255)
+                        selected = selected?.takeIf { it.name.contains(query.trim(), ignoreCase = true) }
+                    }, Modifier.fillMaxWidth(),
+                    label = { Text("Search this folder") }, singleLine = true,
+                )
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Name", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                Text("Size", style = MaterialTheme.typography.labelMedium)
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            val visible = remember(workspace.entries, query) {
+                workspace.entries.filter { it.name.contains(query.trim(), ignoreCase = true) }
+            }
+            LazyColumn(Modifier.weight(1f).semantics { contentDescription = "Files in current folder" }) {
+                items(visible) { entry ->
+                    val active = entry == selected
+                    Surface(color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { selected = entry }.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            if (entry.directory) DeviceIcon(DeviceGlyph.Folder, color = MaterialTheme.colorScheme.primary)
+                            else SessionIcon(SessionGlyph.File, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(entry.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                if (entry.directory) "—" else fileSize(entry.size),
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.End,
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+            if (workspace.truncated) Text("Showing the first group of items.")
+            if (workspace.listed && workspace.entries.isEmpty() && workspace.error.isEmpty()) Text("This folder is empty.")
+            if (query.isNotBlank() && workspace.entries.isNotEmpty() && visible.isEmpty()) Text("No matching files.")
+            val entry = selected
+            if (entry != null && !workspace.transferring) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    if (entry.directory) TextButton(onClick = { workspace.list(workspace.child(entry.name)) }) { Text("Open") }
+                    else TextButton(onClick = {
+                        downloadChoice = DownloadChoice(workspace.child(entry.name), entry.name)
+                        launchPicker { downloadPicker.launch(null) }
+                    }) { Text("Download") }
+                    TextButton(onClick = { action = FileAction.Rename }) { Text("Rename") }
+                    TextButton(onClick = { action = FileAction.Delete }) { Text("Delete") }
+                }
+            }
+            if (workspace.transferStatus.isNotEmpty()) Text(workspace.transferStatus)
+            if (workspace.transferring) {
+                LinearProgressIndicator(progress = { workspace.transferProgress }, modifier = Modifier.fillMaxWidth())
+                TextButton(enabled = workspace.transferCancellable, onClick = workspace::cancelTransfer) { Text("Cancel transfer") }
+            }
+            action?.let { current ->
+                val target = entry?.let { workspace.child(it.name) }
+                if (current == FileAction.Delete && target != null) {
+                    AlertDialog(
+                        onDismissRequest = { action = null },
+                        title = { Text("Delete workspace item") },
+                        text = { Text("Permanently delete “${entry?.name.orEmpty()}” from the host?") },
+                        dismissButton = { TextButton(onClick = { action = null }) { Text("Cancel") } },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                if (workspace.request("delete", JSONObject().put("path", target))) action = null
+                            }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                        },
+                    )
+                } else {
+                    var name by remember(current) { mutableStateOf(if (current == FileAction.Rename) entry?.name.orEmpty() else "") }
+                    val valid = name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\\' !in name
+                    AlertDialog(
+                        onDismissRequest = { action = null },
+                        title = { Text(current.title) },
+                        text = { OutlinedTextField(name, { name = it.take(255) }, label = { Text("Name") }, singleLine = true) },
+                        dismissButton = { TextButton(onClick = { action = null }) { Text("Cancel") } },
+                        confirmButton = {
+                            TextButton(enabled = valid, onClick = {
+                                val args = if (current == FileAction.Create) JSONObject().put("path", workspace.child(name))
+                                           else JSONObject().put("path", target).put("to", workspace.child(name))
+                                if (workspace.request(if (current == FileAction.Create) "mkdir" else "rename", args)) action = null
+                            }) { Text(if (current == FileAction.Create) "Create" else "Rename") }
+                        },
+                    )
                 }
             }
         }
-        if (workspace.truncated) Text("Showing the first group of items.")
-        if (workspace.listed && workspace.entries.isEmpty() && workspace.error.isEmpty()) Text("This folder is empty.")
-        val entry = selected
-        if (entry != null && !workspace.transferring) {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                if (entry.directory) TextButton(onClick = { workspace.list(workspace.child(entry.name)) }) { Text("Open") }
-                else TextButton(onClick = {
-                    downloadChoice = DownloadChoice(workspace.child(entry.name), entry.name)
-                    launchPicker { downloadPicker.launch(null) }
-                }) { Text("Download") }
-                TextButton(onClick = { action = FileAction.Rename }) { Text("Rename") }
-                TextButton(onClick = { action = FileAction.Delete }) { Text("Delete") }
-            }
-        }
-        if (workspace.transferStatus.isNotEmpty()) Text(workspace.transferStatus)
-        if (workspace.transferring) {
-            LinearProgressIndicator(progress = { workspace.transferProgress }, modifier = Modifier.fillMaxWidth())
-            TextButton(enabled = workspace.transferCancellable, onClick = workspace::cancelTransfer) { Text("Cancel transfer") }
-        }
-        action?.let { current ->
-            val target = entry?.let { workspace.child(it.name) }
-            if (current == FileAction.Delete && target != null) {
-                AlertDialog(
-                    onDismissRequest = { action = null },
-                    title = { Text("Delete workspace item") },
-                    text = { Text("Permanently delete “${entry?.name.orEmpty()}” from the host?") },
-                    dismissButton = { TextButton(onClick = { action = null }) { Text("Cancel") } },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            if (workspace.request("delete", JSONObject().put("path", target))) action = null
-                        }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-                    },
-                )
-            } else {
-                var name by remember(current) { mutableStateOf(if (current == FileAction.Rename) entry?.name.orEmpty() else "") }
-                val valid = name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\\' !in name
-                AlertDialog(
-                    onDismissRequest = { action = null },
-                    title = { Text(current.title) },
-                    text = { OutlinedTextField(name, { name = it.take(255) }, label = { Text("Name") }, singleLine = true) },
-                    dismissButton = { TextButton(onClick = { action = null }) { Text("Cancel") } },
-                    confirmButton = {
-                        TextButton(enabled = valid, onClick = {
-                            val args = if (current == FileAction.Create) JSONObject().put("path", workspace.child(name))
-                                       else JSONObject().put("path", target).put("to", workspace.child(name))
-                            if (workspace.request(if (current == FileAction.Create) "mkdir" else "rename", args)) action = null
-                        }) { Text(if (current == FileAction.Create) "Create" else "Rename") }
-                    },
-                )
-            }
-        }
     }
+}
+
+private fun fileSize(bytes: Long): String = when {
+    bytes >= (1L shl 30) -> "${format("%.1f", bytes.toDouble() / (1L shl 30))} GiB"
+    bytes >= (1L shl 20) -> "${format("%.1f", bytes.toDouble() / (1L shl 20))} MiB"
+    bytes >= (1L shl 10) -> "${format("%.1f", bytes.toDouble() / (1L shl 10))} KiB"
+    else -> "$bytes B"
 }
 
 @Composable
@@ -310,32 +454,76 @@ private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: M
     val density = LocalDensity.current
     val columnPx = with(density) { 8.sp.toPx() }
     val rowPx = with(density) { 18.sp.toPx() }
-    fun send(suffix: String) {
+    fun send(suffix: String, clearInput: Boolean = true) {
         val text = if (suffix == "\r" || suffix == "\t") input + suffix else suffix
-        if (workspace.request("terminal_send", JSONObject().put("text", text))) input = ""
+        if (workspace.request("terminal_send", JSONObject().put("text", text)) && clearInput) input = ""
     }
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (!typing) TextButton(onClick = {
-            if (workspace.terminalActive) workspace.request("terminal_close")
-            else workspace.openTerminal()
-        }) { Text(if (workspace.terminalActive) "Close terminal" else "Open terminal") }
-        Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged {
-            workspace.terminalSize = IntSize((it.width / columnPx).toInt().coerceIn(32, 180),
-                                            (it.height / rowPx).toInt().coerceIn(12, 80))
-        }) {
-            Text(workspace.terminalView, Modifier.fillMaxSize().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
-                fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, softWrap = false)
-        }
-        if (workspace.terminalActive) {
-            if (!typing) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                for ((label, key) in listOf("Ctrl+C" to "\u0003", "Esc" to "\u001b", "Tab" to "\t")) {
-                    TextButton(onClick = { send(key) }) { Text(label) }
-                }
-                Button(onClick = { send("\r") }) { Text("Send") }
+    val entry: @Composable (Modifier) -> Unit = { fieldModifier ->
+        OutlinedTextField(
+            input, { input = it.take(512) }, fieldModifier, label = { Text("Terminal input") },
+            singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { send("\r") }),
+        )
+    }
+    val shortcuts: @Composable (Modifier, Boolean) -> Unit = { keysModifier, includeClose ->
+        Row(
+            keysModifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(onClick = { send("\r") }) { Text("Send") }
+            for ((label, key) in listOf(
+                "Esc" to "\u001b", "Ctrl+C" to "\u0003", "Tab" to "\t",
+                "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C",
+            )) {
+                OutlinedButton(
+                    onClick = { send(key, clearInput = key != "\u001b") },
+                    enabled = input.isEmpty() || !key.startsWith("\u001b["),
+                    shape = MaterialTheme.shapes.small,
+                ) { Text(label) }
             }
-            OutlinedTextField(input, { input = it.take(512) }, Modifier.fillMaxWidth(), label = { Text("Terminal input") },
-                singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { send("\r") }))
+            if (includeClose) TextButton(onClick = { workspace.request("terminal_close") }) { Text("Close terminal") }
+        }
+    }
+    val shortScreen = LocalConfiguration.current.screenHeightDp < 560
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val inlineControls = maxWidth >= 650.dp && shortScreen
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (!typing && (!workspace.terminalActive || !inlineControls)) {
+                TextButton(onClick = {
+                    if (workspace.terminalActive) workspace.request("terminal_close")
+                    else workspace.openTerminal()
+                }) { Text(if (workspace.terminalActive) "Close terminal" else "Open terminal") }
+            }
+            Box(
+                Modifier.weight(1f).fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest, MaterialTheme.shapes.medium)
+                    .padding(horizontal = 10.dp, vertical = 6.dp).onSizeChanged {
+                        workspace.terminalSize = IntSize((it.width / columnPx).toInt().coerceIn(32, 180),
+                            (it.height / rowPx).toInt().coerceIn(12, 80))
+                    },
+            ) {
+                Text(
+                    workspace.terminalView,
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
+                    fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, softWrap = false,
+                )
+            }
+            if (workspace.terminalActive) {
+                if (inlineControls) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        entry(Modifier.weight(1f))
+                        if (!typing) shortcuts(Modifier.weight(1.3f), true)
+                    }
+                } else {
+                    if (!typing) shortcuts(Modifier.fillMaxWidth(), false)
+                    entry(Modifier.fillMaxWidth())
+                }
+            }
         }
     }
 }

@@ -7,7 +7,7 @@ use jni::{
 };
 use zdesk_core::identity::Identity;
 
-use crate::{session, workspace};
+use crate::{connection::Selection, session, workspace};
 
 fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> jni::errors::Result<String> {
     Ok(env.get_string(value)?.into())
@@ -41,7 +41,7 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_open(
     address: JString<'_>,
     pinned: JString<'_>,
 ) -> jlong {
-    open_session(env, identity, address, pinned, session::open)
+    open_session(env, identity, address, pinned, session::open, 0)
 }
 
 #[unsafe(no_mangle)]
@@ -52,7 +52,25 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_openWorkspace(
     address: JString<'_>,
     pinned: JString<'_>,
 ) -> jlong {
-    open_session(env, identity, address, pinned, workspace::open)
+    open_session(env, identity, address, pinned, workspace::open, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_openSelected(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    identity: JString<'_>,
+    address: JString<'_>,
+    pinned: JString<'_>,
+    selection: jint,
+    is_workspace: jboolean,
+) -> jlong {
+    let open = if is_workspace != 0 {
+        workspace::open
+    } else {
+        session::open
+    };
+    open_session(env, identity, address, pinned, open, selection)
 }
 
 fn open_session(
@@ -60,13 +78,19 @@ fn open_session(
     identity: JString<'_>,
     address: JString<'_>,
     pinned: JString<'_>,
-    open: fn(&Path, &str, &str) -> anyhow::Result<i64>,
+    open: fn(&Path, &str, &str, Selection) -> anyhow::Result<i64>,
+    selection: jint,
 ) -> jlong {
     let result = (|| -> anyhow::Result<i64> {
         let identity = java_string(&mut env, &identity)?;
         let address = java_string(&mut env, &address)?;
         let pinned = java_string(&mut env, &pinned)?;
-        open(Path::new(&identity), &address, &pinned)
+        open(
+            Path::new(&identity),
+            &address,
+            &pinned,
+            Selection::try_from(selection)?,
+        )
     })();
     match result {
         Ok(handle) => handle,

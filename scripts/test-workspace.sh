@@ -189,7 +189,7 @@ PY
         return 1
     }
     wait_for_picker_item() {
-        local attribute=$1 window=$2 point x y deadline=$((SECONDS + 20))
+        local attribute=$1 window=$2 point x y start end deadline=$((SECONDS + 20))
         shift 2
         while (( SECONDS < deadline )); do
             if dump_ui && point="$(python - "$fixture/view.xml" "$attribute" "$window" "$@" <<'PY'
@@ -217,14 +217,20 @@ for node in root.iter("node"):
     package = node.get("package", "")
     if value not in labels or node.get("enabled") != "true":
         continue
-    if window != "workspace" and not package.endswith(".documentsui"):
+    if not window.startswith("workspace") and not package.endswith(".documentsui"):
         continue
     if window == "picker_root" and not within(node, "roots_list"):
         continue
     if window == "picker_entry" and not within(node, "dir_list"):
         continue
-    if window == "workspace" and package != "com.zerobits.zdesk":
+    if window.startswith("workspace") and package != "com.zerobits.zdesk":
         continue
+    if window == "workspace_file":
+        container = node
+        while container is not None and container.get("content-desc") != "Files in current folder":
+            container = parent.get(container)
+        if container is None:
+            continue
     if window == "picker_entry":
         card = node
         while card is not None and not card.get("resource-id", "").endswith("/item_root"):
@@ -242,6 +248,23 @@ PY
                 read -r x y <<<"$point"
                 "${adb[@]}" shell input tap "$x" "$y"
                 return
+            fi
+            if [[ "$window" == workspace_file ]] && point="$(python - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+for node in ET.parse(sys.argv[1]).iter("node"):
+    if node.get("content-desc") == "Files in current folder" and node.get("scrollable") == "true":
+        left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
+        print((left + right) // 2, (top + 4 * bottom) // 5, (4 * top + bottom) // 5)
+        break
+else:
+    raise SystemExit(1)
+PY
+            )"; then
+                read -r x start end <<<"$point"
+                "${adb[@]}" shell input swipe "$x" "$start" "$x" "$end" 260
             fi
         done
         printf 'Workspace transfer UI timed out waiting for %s\n' "$*" >&2
@@ -318,7 +341,7 @@ PYUI
         picker_requested=false
         wait_for_view 'Upload verified and saved.'
 
-        wait_for_picker_item text workspace "$download_name"
+        wait_for_picker_item text workspace_file "$download_name"
         picker_requested=true
         wait_for_picker_item text workspace Download
         open_picker_folder
@@ -379,12 +402,12 @@ PY
     tap_label 'Open terminal'
     dump_ui
     tap_label 'Terminal input'
-    "${adb[@]}" shell input text "printf%sZDESK-WORKSPACE"
+    "${adb[@]}" shell "input text 'echo%sZDESK-WORKSPACE\$((80+1))'"
     "${adb[@]}" shell input keyevent KEYCODE_ENTER
     if "${adb[@]}" shell dumpsys input_method | grep -F 'mInputShown=true' >/dev/null; then
         "${adb[@]}" shell input keyevent KEYCODE_BACK
     fi
-    wait_for_view 'ZDESK-WORKSPACE'
+    wait_for_view 'ZDESK-WORKSPACE81'
 
     if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
         mkdir -p "$ZDESK_TEST_ARTIFACTS"

@@ -14,7 +14,10 @@ use zdesk_core::rtc::{
     ConnectionType, MAX_WORKSPACE_RECORD_BYTES, WorkspaceAccess, WorkspaceSession,
 };
 
-use crate::session::{self, Handle};
+use crate::{
+    connection::{Provider, Selection},
+    session::{self, Handle},
+};
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -39,18 +42,26 @@ enum Exchange {
 
 pub(crate) struct Session {
     state: Mutex<State>,
+    provider: Provider,
     exchange: Mutex<Exchange>,
     requests: mpsc::Sender<String>,
     pub(crate) stop: watch::Sender<bool>,
 }
 
-pub(crate) fn open(identity: &Path, address: &str, profile: &str) -> Result<i64> {
-    let (identity, address, profile) = session::endpoint(identity, address, profile)?;
+pub(crate) fn open(
+    identity: &Path,
+    address: &str,
+    profile: &str,
+    selection: Selection,
+) -> Result<i64> {
+    let (identity, address, profile, provider) =
+        session::endpoint(identity, address, profile, selection)?;
     let runtime = session::runtime()?;
     let (stop, mut stopped) = watch::channel(false);
     let (requests, mut queued) = mpsc::channel(1);
     let session = Arc::new(Session {
         state: Mutex::new(State::Connecting),
+        provider,
         exchange: Mutex::new(Exchange::Idle),
         requests,
         stop,
@@ -133,7 +144,9 @@ impl Session {
 
     pub(crate) fn details(&self) -> Option<String> {
         let state = self.state.lock().ok()?;
-        serde_json::to_string(&*state).ok()
+        let mut details = serde_json::to_value(&*state).ok()?;
+        details["provider"] = serde_json::to_value(self.provider).ok()?;
+        Some(details.to_string())
     }
 
     pub(crate) fn request(&self, message: &str) -> bool {
