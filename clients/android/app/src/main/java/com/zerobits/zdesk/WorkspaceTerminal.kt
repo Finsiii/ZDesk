@@ -259,6 +259,17 @@ private data class TerminalRun(
 private data class TerminalFrame(
     val lines: List<List<TerminalRun>>, val cursor: Pair<Int, Int>?, val applicationCursor: Boolean,
 ) {
+    fun plainText(): String = lines.joinToString("\n") { line ->
+        buildString {
+            var column = 0
+            for (run in line) {
+                repeat((run.column - column).coerceAtLeast(0)) { append(' ') }
+                append(run.text)
+                column = run.column + run.width
+            }
+        }.trimEnd()
+    }.trimEnd()
+
     companion object {
         fun read(json: String): TerminalFrame? = runCatching {
             val data = JSONObject(json)
@@ -369,7 +380,7 @@ private class TerminalViewport(
         super.onInitializeAccessibilityNodeInfo(info)
         info.className = TextView::class.java.name
         info.contentDescription = "Terminal display"
-        info.text = view
+        info.text = view.ifEmpty { frame?.plainText().orEmpty() }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

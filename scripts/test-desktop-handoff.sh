@@ -23,8 +23,11 @@ fixture_start
 for device in first second; do
     target/debug/zdesk-client identity "$fixture/$device.key" >"$fixture/$device.cert"
 done
+jq -Rn '[{certificate: input, control: true, workspace: {metrics: true, files: false, terminal: false}}]' \
+    <"$fixture/first.cert" >"$fixture/host.paired.json"
+chmod 600 "$fixture/host.paired.json"
 target/debug/zdesk-host serve --bind 127.0.0.1:0 --identity "$fixture/host.key" \
-    --controller "$fixture/first.cert" --controller "$fixture/second.cert" \
+    --controller "$fixture/second.cert" \
     --x11-display "$DISPLAY" --width "$fixture_width" --height "$fixture_height" --encoder software \
     --pair control --dashboard-socket "$fixture/dashboard.sock" >"$fixture/host.log" 2>&1 &
 fixture_host=$!
@@ -85,3 +88,43 @@ gst-launch-1.0 -q filesrc location="$fixture/desktop.h264" ! h264parse ! avdec_h
 awk '/capture running/ && !first { first=NR; next } /session resources released/ && first && !released { released=NR; next } /capture running/ && released { second=NR } END { exit !(first && released && second && first < released && released < second) }' "$fixture/host.log"
 cat "$fixture/second.log"
 printf 'The owner released the first session and the approved device rendered and controlled the same desktop.\n'
+
+workspace=(target/debug/zdesk-client workspace --address "$address" --host-cert "$fixture/host.cert"
+    --identity "$fixture/first.key" --request '{"op":"metrics"}')
+"${workspace[@]}" --hold >"$fixture/workspace.log" 2>&1 &
+first=$!
+for _ in {1..60}; do
+    if grep -Fq 'memory_total_kib' "$fixture/workspace.log"; then break; fi
+    kill -0 "$first"
+    sleep .1
+done
+grep -Fq 'memory_total_kib' "$fixture/workspace.log"
+python3 - "$fixture/dashboard.sock" <<'PY'
+import json
+import socket
+import sys
+
+def command(value):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(sys.argv[1])
+        client.sendall(json.dumps(value).encode() + b"\n")
+        return json.load(client.makefile())
+
+current = command({"op": "status"})
+assert current["in_use"] and current["paired"] == 1
+assert current["active_device"] == current["devices"][0]["id"]
+assert command({"op": "revoke", "id": current["active_device"]})["paired"] == 0
+PY
+for _ in {1..50}; do
+    if ! kill -0 "$first" 2>/dev/null; then break; fi
+    sleep .1
+done
+! kill -0 "$first" 2>/dev/null
+wait "$first" || true
+first=
+if "${workspace[@]}" >"$fixture/revoked.log" 2>&1; then
+    printf 'Revoked device reconnected to the workspace\n' >&2
+    exit 1
+fi
+printf 'The owner revoked an active workspace client and its certificate could no longer connect.\n'
