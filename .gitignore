@@ -1,6 +1,9 @@
-AGENTS.md
-.codex
-MEMORY.md
+/AGENTS.md
+/.codex
+/MEMORY.md
+/STATUS.md
+/CONNECT.md
+/phase0-3.md
 .env
 
 /target/

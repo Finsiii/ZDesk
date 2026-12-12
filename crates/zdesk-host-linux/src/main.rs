@@ -537,16 +537,30 @@ impl Sessions {
         let Some(handoff) = &self.handoff else {
             return Ok(None);
         };
-        let certificate = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certificates| certificates.first())
-            .context("Missing authorized device certificate")?;
-        handoff
-            .queue(zdesk_core::pairing::device_id(certificate))
-            .map(Some)
+        handoff.queue(peer_id(tls)?).map(Some)
     }
+
+    fn activate<'a, S>(
+        &'a self,
+        tls: &tokio_rustls::server::TlsStream<S>,
+        waiting: Option<handoff::Waiting<'a>>,
+    ) -> Result<Option<handoff::Active<'a>>> {
+        match (waiting, &self.handoff) {
+            (Some(waiting), _) => waiting.activate().map(Some),
+            (None, Some(handoff)) => handoff.activate(peer_id(tls)?).map(Some),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+fn peer_id<S>(tls: &tokio_rustls::server::TlsStream<S>) -> Result<String> {
+    let certificate = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .context("Missing authorized device certificate")?;
+    Ok(zdesk_core::pairing::device_id(certificate))
 }
 
 const SESSION_HANDOVER_WAIT: Duration = Duration::from_secs(8);
@@ -765,11 +779,11 @@ async fn serve(
                         tracing::debug!("authorized connection timed out waiting for the active session");
                         return Ok(());
                     };
+                    let active = sessions.activate(&tls, wait)?;
                     let Ok(grant) = server.signaling().and_then(|current| current.session_grant(&tls)) else {
                         tracing::debug!("paired permissions changed before session admission");
                         return Ok(());
                     };
-                    let active = wait.map(handoff::Waiting::activate).transpose()?;
                     let result = handoff::run(active, stopped, |mut stopped| async {
                     match grant {
                         SessionGrant::Desktop { control, audio } => {

@@ -36,6 +36,9 @@ qt_add_executable(zdesk-desktop WIN32
     src/workspace_transfer.cpp src/workspace_transfer.hpp
 )
 qt_add_resources(zdesk-desktop "application_qml" PREFIX "/" FILES qml/Connect.qml)
+set(ZDESK_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/../../assets")
+qt_add_resources(zdesk-desktop "brand" PREFIX "/brand" BASE "${ZDESK_ASSETS}"
+    FILES "${ZDESK_ASSETS}/com.zerobits.zdesk.svg")
 target_compile_definitions(zdesk-desktop PRIVATE QT_NO_KEYWORDS)
 target_link_libraries(zdesk-desktop PRIVATE Qt6::Widgets Qt6::QuickWidgets Qt6::QuickControls2 PkgConfig::GST zdesk_core)
 if(WIN32)
@@ -48,5 +51,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/zdesk")
     install(TARGETS zdesk-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
     install(FILES "${ZDESK_CORE_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/zdesk")
+    install(FILES "${ZDESK_ASSETS}/com.zerobits.zdesk.svg"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
     add_subdirectory(dashboard)
 endif()

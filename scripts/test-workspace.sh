@@ -83,7 +83,8 @@ if [[ "$mode" == cli ]]; then
     fi
     "${client[@]}" --identity "$fixture/metrics.key" \
         --request '{"op":"metrics"}' --request '{"op":"list","path":""}' \
-        --request '{"op":"terminal_open","rows":24,"cols":80}' >"$fixture/limited.jsonl"
+        --request '{"op":"terminal_open","rows":24,"cols":80}' \
+        --request '{"op":"processes"}' >"$fixture/limited.jsonl"
     printf 'upload integrity fixture\n' >"$fixture/expected-upload"
     digest="$(sha256sum "$fixture/expected-upload" | cut -d' ' -f1)"
     length="$(wc -c <"$fixture/expected-upload")"
@@ -114,7 +115,12 @@ def replies(name):
 
 limited = replies("limited.jsonl")
 assert limited[0]["memory_total_kib"] > 0
-assert [record["ok"] for record in limited] == [True, False, False]
+assert [record["ok"] for record in limited] == [True, False, False, True]
+processes = limited[3]["processes"]
+assert 1 <= len(processes) <= 24
+assert all(set(process) == {"name", "pid", "rss_kib"} for process in processes)
+assert [process["rss_kib"] for process in processes] == sorted(
+    (process["rss_kib"] for process in processes), reverse=True)
 full = replies("full.jsonl")
 assert [record["ok"] for record in full] == [True, True, False] + [True] * 10
 assert [entry["name"] for entry in full[1]["entries"]] == ["demo.txt"]
@@ -388,6 +394,25 @@ PY
         mkdir -p "$ZDESK_TEST_ARTIFACTS"
         "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-workspace.png"
     fi
+    for _ in {1..6}; do
+        if grep -Fq 'text="Read processes"' "$fixture/view.xml"; then break; fi
+        read -r x start end < <(python - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1])
+area = next(node for node in root.iter("node") if node.get("scrollable") == "true")
+left, top, right, bottom = map(int, re.findall(r"\d+", area.get("bounds")))
+print((left + right) // 2, (top + 4 * bottom) // 5, (3 * top + bottom) // 4)
+PY
+        )
+        "${adb[@]}" shell input swipe "$x" "$start" "$x" "$end" 360
+        dump_ui
+    done
+    tap_label 'Read processes'
+    wait_for_view 'Refresh processes'
+    ! grep -Fq 'The host could not provide a process list' "$fixture/view.xml"
     tap_label Files
     wait_for_view 'demo.txt'
     ! grep -q 'outside-link' "$fixture/view.xml"

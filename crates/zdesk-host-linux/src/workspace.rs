@@ -1,6 +1,7 @@
 mod clipboard;
 mod files;
 mod metrics;
+mod processes;
 mod terminal;
 
 use std::{
@@ -101,6 +102,7 @@ pub(super) async fn serve(
     let mut state = Operations {
         access,
         metrics: Metrics::default(),
+        processes: processes::Sampler::default(),
         files: file_root.filter(|_| access.files).map(Files::new),
         terminal: Terminal::default(),
         clipboard_display,
@@ -153,6 +155,7 @@ pub(super) async fn serve(
 struct Operations {
     access: WorkspaceAccess,
     metrics: Metrics,
+    processes: processes::Sampler,
     files: Option<Files>,
     terminal: Terminal,
     clipboard_display: Option<String>,
@@ -211,6 +214,10 @@ impl Operations {
                 ensure!(self.access.metrics, "System metrics are not authorized");
                 Ok(serde_json::to_value(self.metrics.sample()?)?)
             }
+            "processes" => {
+                ensure!(self.access.metrics, "System metrics are not authorized");
+                Ok(serde_json::to_value(self.processes.sample(ensure_open)?)?)
+            }
             "list" | "preview" | "mkdir" | "rename" | "delete" | "download_start"
             | "download_chunk" | "upload_start" | "upload_chunk" | "upload_finish"
             | "cancel_transfer" => {
@@ -264,6 +271,7 @@ mod tests {
                 ..Default::default()
             },
             metrics: Metrics::default(),
+            processes: processes::Sampler::default(),
             files: None,
             terminal: Terminal::default(),
             clipboard_display: None,
@@ -279,6 +287,9 @@ mod tests {
         assert!(report["storage"]["total_bytes"].as_u64().unwrap_or(0) > 0);
         assert_eq!(report["architecture"], std::env::consts::ARCH);
         assert!(serde_json::to_vec(&report).unwrap().len() < MAX_WORKSPACE_RECORD_BYTES);
+        let processes = state.execute(&json!({"op":"processes"})).unwrap();
+        assert!(processes["processes"].is_array());
+        assert!(serde_json::to_vec(&processes).unwrap().len() < MAX_WORKSPACE_RECORD_BYTES);
         assert!(state.execute(&json!({"op":"list", "path":""})).is_err());
         assert!(
             state
@@ -298,6 +309,7 @@ mod tests {
                 ..Default::default()
             },
             metrics: Metrics::default(),
+            processes: processes::Sampler::default(),
             files: Some(Files::new(Arc::new(FileRoot::open(directory.path())?))),
             terminal: Terminal::default(),
             clipboard_display: None,
@@ -305,6 +317,7 @@ mod tests {
             stopped: watch::channel(false).1,
             lease_ended: watch::channel(false).1,
         };
+        assert!(state.execute(&json!({"op":"processes"})).is_err());
         assert_eq!(
             state.execute(&json!({"op":"list", "path":""}))?["entries"][0]["name"],
             "hello.txt"

@@ -172,11 +172,8 @@ impl Control {
                 self.status()
             }
             Request::Revoke { id } => {
-                let _idle = self
-                    .session
-                    .try_acquire()
-                    .context("End the active session before removing a pairing")?;
                 self.pairing.revoke(&id)?;
+                self.handoff.revoke(&id)?;
                 self.status()
             }
             Request::Handoff { id } => {
@@ -236,6 +233,7 @@ impl Control {
             "paired": devices.len(),
             "devices": devices,
             "in_use": self.session.available_permits() == 0,
+            "active_device": self.handoff.active_device(),
             "handoff_device": self.handoff.candidate(),
             "invitation_seconds": invitation.map_or(0, |time| time.as_millis().div_ceil(1000)),
             "file_root": self.invite.file_scope,

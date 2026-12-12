@@ -10,21 +10,20 @@ ApplicationWindow {
     minimumWidth: 750
     minimumHeight: 620
     title: qsTr("ZDesk")
-    color: "#10121a"
+    color: "#11131a"
 
     property int page: 0
-    readonly property color navigation: "#0d0f15"
-    readonly property color surface: "#151821"
+    readonly property color navigation: "#15171f"
+    readonly property color surface: "#181b24"
     readonly property color raised: "#222837"
     readonly property color edge: "#303746"
     readonly property color outline: "#848da3"
     readonly property color ink: "#f4f5fa"
     readonly property color secondary: "#b3bacc"
-    readonly property color accent: "#a8b8ff"
+    readonly property color accent: "#b8c7ff"
     readonly property color accentInk: "#14214b"
     readonly property color selected: "#283659"
     readonly property color selectedInk: "#dce4ff"
-    readonly property color ready: "#84d5ae"
     readonly property color attention: "#ffa8a6"
     readonly property bool online: host.state === "online"
     readonly property bool offline: host.state === "offline"
@@ -142,7 +141,7 @@ ApplicationWindow {
 
     component Group: Rectangle {
         color: window.surface
-        radius: 10
+        radius: 6
         border.color: window.edge
         Layout.fillWidth: true
     }
@@ -298,7 +297,7 @@ ApplicationWindow {
 
         Rectangle {
             color: window.navigation
-            Layout.preferredWidth: window.width < 860 ? 174 : 190
+            Layout.preferredWidth: window.width < 860 ? 174 : 206
             Layout.fillHeight: true
             Rectangle { width: 1; height: parent.height; anchors.right: parent.right; color: window.edge }
 
@@ -310,12 +309,13 @@ ApplicationWindow {
                     Layout.topMargin: 11
                     Layout.bottomMargin: 26
                     spacing: 10
-                    Rectangle {
+                    Image {
                         Layout.preferredWidth: 32
                         Layout.preferredHeight: 32
-                        radius: 9
-                        color: window.selected
-                        Glyph { anchors.centerIn: parent; name: "host"; tint: window.selectedInk }
+                        source: "qrc:/brand/com.zerobits.zdesk.svg"
+                        sourceSize.width: 64
+                        sourceSize.height: 64
+                        smooth: true
                     }
                     Heading { text: "ZDesk"; font.pixelSize: 23 }
                 }
@@ -339,7 +339,7 @@ ApplicationWindow {
 
                 ColumnLayout {
                     id: content
-                    width: Math.min(parent.width - (window.width < 920 ? 36 : 88), 950)
+                    width: Math.min(parent.width - (window.width < 920 ? 36 : 88), 860)
                     anchors.horizontalCenter: parent.horizontalCenter
                     y: 30
                     spacing: 20
@@ -350,7 +350,7 @@ ApplicationWindow {
                         Heading {
                             Layout.fillWidth: true
                             text: window.page === 0 ? qsTr("This computer") : window.page === 1 ? qsTr("Devices") : qsTr("Tailscale")
-                            font.pixelSize: 30
+                            font.pixelSize: 27
                         }
                         Action {
                             visible: window.page === 0
@@ -385,29 +385,46 @@ ApplicationWindow {
                         spacing: 17
                         Group {
                             color: window.surface
-                            implicitHeight: hostSummary.implicitHeight + 38
-                            RowLayout {
+                            implicitHeight: hostSummary.implicitHeight + 36
+                            ColumnLayout {
                                 id: hostSummary
-                                x: 19; y: 19
-                                width: parent.width - 38
-                                spacing: 14
-                                Rectangle {
-                                    Layout.preferredWidth: 9
-                                    Layout.preferredHeight: 9
-                                    radius: width / 2
-                                    color: window.online ? window.ready : window.outline
-                                }
-                                ColumnLayout {
+                                x: 18; y: 18
+                                width: parent.width - 36
+                                spacing: 12
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 4
-                                    Heading {
+                                    spacing: 12
+                                    Glyph { name: "host"; tint: window.accent }
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        text: window.hostLabel
-                                        font.pixelSize: 21
+                                        spacing: 3
+                                        Heading { Layout.fillWidth: true; text: window.hostLabel }
+                                        Body { Layout.fillWidth: true; text: window.transportLabel }
                                     }
-                                    Body {
+                                    Action {
+                                        text: window.online ? qsTr("Stop host") : qsTr("Start host")
+                                        primary: !window.online
+                                        enabled: (window.online || window.offline) && !host.loginBusy && !host.removeBusy
+                                        onClicked: window.online ? stopDialog.open() : host.start()
+                                    }
+                                }
+                                Rule { visible: window.online }
+                                GridLayout {
+                                    visible: window.online
+                                    Layout.fillWidth: true
+                                    columns: width > 600 ? 3 : 1
+                                    columnSpacing: 15
+                                    rowSpacing: 5
+                                    TextEdit {
+                                        visible: host.address.length > 0
                                         Layout.fillWidth: true
-                                        text: window.transportLabel
+                                        text: host.address
+                                        color: window.secondary
+                                        font.family: "monospace"
+                                        font.pixelSize: 13
+                                        readOnly: true
+                                        selectByMouse: true
+                                        Accessible.name: qsTr("Host address")
                                     }
                                     Body {
                                         visible: window.online && host.input.length > 0
@@ -425,28 +442,12 @@ ApplicationWindow {
                                             : qsTr("Monitor selection requires local approval")
                                         color: host.monitor === "approval_required" ? window.attention : window.secondary
                                     }
-                                    Action {
-                                        visible: window.online && host.monitor === "approval_required"
-                                        text: host.monitorApprovalBusy ? qsTr("Waiting for monitor selection…") : qsTr("Approve monitor")
-                                        enabled: !host.inUse && !host.monitorApprovalBusy
-                                        onClicked: host.approveMonitor()
-                                    }
-                                }
-                                TextEdit {
-                                    visible: window.online && host.address.length > 0 && window.width >= 850
-                                    text: host.address
-                                    color: window.secondary
-                                    font.family: "monospace"
-                                    font.pixelSize: 13
-                                    readOnly: true
-                                    selectByMouse: true
-                                    Accessible.name: qsTr("Host address")
                                 }
                                 Action {
-                                    text: window.online ? qsTr("Stop host") : qsTr("Start host")
-                                    primary: !window.online
-                                    enabled: (window.online || window.offline) && !host.loginBusy && !host.removeBusy
-                                    onClicked: window.online ? stopDialog.open() : host.start()
+                                    visible: window.online && host.monitor === "approval_required"
+                                    text: host.monitorApprovalBusy ? qsTr("Waiting for monitor selection…") : qsTr("Approve monitor")
+                                    enabled: !host.inUse && !host.monitorApprovalBusy
+                                    onClicked: host.approveMonitor()
                                 }
                             }
                         }
@@ -597,11 +598,10 @@ ApplicationWindow {
                                     Action { text: qsTr("Pair a phone"); onClicked: window.page = 0 }
                                 }
                                 Body {
-                                    visible: !window.online || host.paired === 0 || host.inUse
+                                    visible: !window.online || host.paired === 0
                                     Layout.fillWidth: true
                                     text: !window.online ? qsTr("Start the host to manage pairing permissions.")
-                                        : host.paired === 0 ? qsTr("No phones paired yet.")
-                                        : qsTr("End the active session to remove a pairing.")
+                                        : qsTr("No phones paired yet.")
                                 }
                                 Repeater {
                                     model: host.devices
@@ -620,10 +620,14 @@ ApplicationWindow {
                                                 Heading { text: qsTr("Device %1").arg(modelData.id.slice(0, 8)) }
                                                 Body { Layout.fillWidth: true; text: window.permissions(modelData) }
                                             }
+                                            Body {
+                                                visible: modelData.id === host.activeDevice
+                                                text: qsTr("In session")
+                                                color: window.accent
+                                            }
                                             Action {
                                                 text: qsTr("Remove")
                                                 destructive: true
-                                                enabled: !host.inUse
                                                 onClicked: {
                                                     revokeDialog.deviceId = modelData.id
                                                     revokeDialog.open()
@@ -650,7 +654,7 @@ ApplicationWindow {
                                 spacing: 12
                                 Glyph {
                                     name: "network"
-                                    tint: window.online && host.transport === "tailnet" ? window.ready : window.secondary
+                                    tint: window.online && host.transport === "tailnet" ? window.accent : window.secondary
                                 }
                                 ColumnLayout {
                                     Layout.fillWidth: true
@@ -760,7 +764,9 @@ ApplicationWindow {
             spacing: 13
             Body {
                 Layout.fillWidth: true
-                text: qsTr("This device will need a new pairing QR to connect.")
+                text: host.activeDevice === revokeDialog.deviceId
+                    ? qsTr("This ends the active session. The device will need a new pairing QR.")
+                    : qsTr("This device will need a new pairing QR to connect.")
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -770,7 +776,7 @@ ApplicationWindow {
                     text: qsTr("Remove pairing")
                     primary: true
                     destructive: true
-                    enabled: window.online && !host.inUse
+                    enabled: window.online
                     onClicked: {
                         host.revoke(revokeDialog.deviceId)
                         revokeDialog.close()

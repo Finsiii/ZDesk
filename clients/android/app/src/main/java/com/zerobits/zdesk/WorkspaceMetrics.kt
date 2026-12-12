@@ -31,7 +31,7 @@ import java.util.Locale
 import org.json.JSONObject
 
 @Composable
-internal fun MetricsPage(sample: JSONObject?) {
+internal fun MetricsPage(sample: JSONObject?, processes: JSONObject?, readProcesses: () -> Unit) {
     if (sample == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -64,8 +64,29 @@ internal fun MetricsPage(sample: JSONObject?) {
             }
             item("storage") { StorageSection(sample.optJSONObject("storage")) }
             item("network") { NetworkSection(sample) }
+            item("processes") { ProcessesSection(processes, readProcesses) }
             item("sensors") { SensorsSection(sample) }
             item("system") { SystemSection(sample) }
+        }
+    }
+}
+
+@Composable
+private fun ProcessesSection(sample: JSONObject?, refresh: () -> Unit) {
+    MetricsSection("Processes by memory") {
+        TextButton(onClick = refresh) { Text(if (sample == null) "Read processes" else "Refresh processes") }
+        if (sample?.optBoolean("ok") == false) {
+            Text("The host could not provide a process list.", style = MaterialTheme.typography.bodyMedium)
+        } else if (sample != null) {
+            val rows = sample.objects("processes")
+            if (rows.isEmpty()) Text("No processes available for the host account.")
+            for (row in rows) {
+                val pid = row.optInt("pid")
+                val name = row.optString("name").ifBlank { "Process" }
+                val memory = row.optLong("rss_kib") * 1024.0
+                MetricRow("$name · $pid", bytes(memory))
+            }
+            if (sample.optBoolean("scanned_limit_reached")) Text("Showing a partial sample.")
         }
     }
 }

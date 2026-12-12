@@ -3,6 +3,7 @@ members = [
     "crates/zdesk-core",
     "crates/zdesk-protocol",
     "crates/zdesk-security",
+    "crates/zdesk-session",
     "crates/zdesk-host-linux",
     "crates/zdesk-client",
     "servers/signaling",
@@ -10,7 +11,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [workspace.dependencies]
@@ -31,6 +32,7 @@ webrtc = "0.17.1"
 zdesk-core = { path = "crates/zdesk-core" }
 zdesk-protocol = { path = "crates/zdesk-protocol" }
 zdesk-security = { path = "crates/zdesk-security" }
+zdesk-session = { path = "crates/zdesk-session" }
 
 [profile.dev]
 debug = 0

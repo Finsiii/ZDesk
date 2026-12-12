@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -8,14 +9,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{mpsc, watch},
-    time::{MissedTickBehavior, interval, timeout},
+    time::{MissedTickBehavior, interval, sleep_until},
 };
 use zdesk_core::rtc::{
     ConnectionType, MAX_WORKSPACE_RECORD_BYTES, WorkspaceAccess, WorkspaceSession,
 };
+use zdesk_session::{MAX_WORKSPACE_REQUESTS, WorkspaceExchange, WorkspaceOperation};
 
 use crate::{
     connection::{Provider, Route, Selection, config_path},
@@ -44,18 +46,17 @@ enum State {
     },
 }
 
-enum Exchange {
-    Idle,
-    Pending,
-    Reply(String),
+struct Request {
+    record: String,
+    operation: WorkspaceOperation,
 }
 
 pub(crate) struct Session {
     state: Mutex<State>,
     provider: Provider,
-    exchange: Mutex<Exchange>,
+    exchange: Mutex<WorkspaceExchange>,
     reply_ms: AtomicU64,
-    requests: mpsc::Sender<String>,
+    requests: mpsc::Sender<Request>,
     pub(crate) stop: watch::Sender<bool>,
 }
 
@@ -70,11 +71,11 @@ pub(crate) fn open(
         session::endpoint(identity, address, profile, selection)?;
     let runtime = session::runtime()?;
     let (stop, mut stopped) = watch::channel(false);
-    let (requests, mut queued) = mpsc::channel(1);
+    let (requests, mut queued) = mpsc::channel(MAX_WORKSPACE_REQUESTS);
     let session = Arc::new(Session {
         state: Mutex::new(State::Connecting),
         provider,
-        exchange: Mutex::new(Exchange::Idle),
+        exchange: Mutex::new(WorkspaceExchange::default()),
         reply_ms: AtomicU64::new(0),
         requests,
         stop,
@@ -136,7 +137,7 @@ pub(crate) fn open(
             if result.is_err() {
                 session.update(State::Reconnecting { attempt: 0 });
                 if let Ok(mut exchange) = session.exchange.lock() {
-                    *exchange = Exchange::Idle;
+                    *exchange = WorkspaceExchange::default();
                     while queued.try_recv().is_ok() {}
                 }
             }
@@ -173,44 +174,48 @@ impl Session {
     async fn run(
         &self,
         peer: &mut WorkspaceSession,
-        requests: &mut mpsc::Receiver<String>,
+        requests: &mut mpsc::Receiver<Request>,
         stopped: &mut watch::Receiver<bool>,
     ) -> Result<()> {
+        let mut sent = VecDeque::<(WorkspaceOperation, tokio::time::Instant)>::new();
         loop {
-            let request = tokio::select! {
+            let deadline = sent
+                .front()
+                .map(|(_, started)| *started + Duration::from_secs(15));
+            tokio::select! {
                 biased;
                 _ = stopped.changed() => return Ok(()),
+                _ = async {
+                    match deadline {
+                        Some(deadline) => sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => bail!("workspace reply timed out"),
                 reply = peer.receive() => {
-                    reply?;
-                    bail!("unexpected workspace reply");
+                    let reply = reply?;
+                    let (operation, started) = sent.pop_front().context("unexpected workspace reply")?;
+                    let reply = verified_reply(&reply)?.to_owned();
+                    if operation.measures_response() {
+                        self.reply_ms.store(
+                            (started.elapsed().as_millis() as u64).max(1),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    let mut exchange = self.exchange.lock()
+                        .map_err(|_| anyhow::anyhow!("workspace reply unavailable"))?;
+                    ensure!(exchange.complete(operation, reply), "unexpected workspace response order");
                 }
-                request = requests.recv() => request.context("workspace request queue closed")?,
-            };
-            let measure = serde_json::from_str::<serde_json::Value>(&request).is_ok_and(|record| {
-                matches!(record["op"].as_str(), Some("metrics" | "terminal_poll"))
-            });
-            let started = Instant::now();
-            let reply = tokio::select! {
-                biased;
-                _ = stopped.changed() => return Ok(()),
-                reply = async {
-                    peer.send(request.as_bytes()).await?;
-                    timeout(Duration::from_secs(15), peer.receive())
-                        .await.context("workspace reply timed out")?
-                } => reply?,
-            };
-            let reply = verified_reply(&reply)?;
-            if measure {
-                self.reply_ms.store(
-                    (started.elapsed().as_millis() as u64).max(1),
-                    Ordering::Relaxed,
-                );
+                request = requests.recv(), if sent.len() < MAX_WORKSPACE_REQUESTS => {
+                    let request = request.context("workspace request queue closed")?;
+                    let started = tokio::time::Instant::now();
+                    tokio::select! {
+                        biased;
+                        _ = stopped.changed() => return Ok(()),
+                        result = peer.send(request.record.as_bytes()) => result?,
+                    }
+                    sent.push_back((request.operation, started));
+                }
             }
-            let mut exchange = self
-                .exchange
-                .lock()
-                .map_err(|_| anyhow::anyhow!("workspace reply unavailable"))?;
-            *exchange = Exchange::Reply(reply.to_owned());
         }
     }
 
@@ -241,26 +246,38 @@ impl Session {
         let Ok(mut exchange) = self.exchange.lock() else {
             return false;
         };
-        if !matches!(*exchange, Exchange::Idle) {
+        #[derive(Deserialize)]
+        struct Operation {
+            op: String,
+        }
+        let Ok(Operation { op }) = serde_json::from_str(message) else {
+            return false;
+        };
+        use WorkspaceOperation::{Metrics, Other, TerminalInput, TerminalPoll};
+        let operation = match op.as_str() {
+            "terminal_poll" => TerminalPoll,
+            "terminal_send" => TerminalInput,
+            "metrics" => Metrics,
+            _ => Other,
+        };
+        if !exchange.accepts(operation)
+            || self
+                .requests
+                .try_send(Request {
+                    operation,
+                    record: message.to_owned(),
+                })
+                .is_err()
+        {
             return false;
         }
-        if self.requests.try_send(message.to_owned()).is_err() {
-            return false;
-        }
-        *exchange = Exchange::Pending;
+        exchange.push(operation);
         true
     }
 
     pub(crate) fn take_reply(&self, max_bytes: usize) -> std::result::Result<Option<String>, ()> {
         let mut exchange = self.exchange.lock().map_err(|_| ())?;
-        match &*exchange {
-            Exchange::Reply(text) if text.len() > max_bytes => Err(()),
-            Exchange::Reply(_) => match std::mem::replace(&mut *exchange, Exchange::Idle) {
-                Exchange::Reply(text) => Ok(Some(text)),
-                _ => unreachable!(),
-            },
-            _ => Ok(None),
-        }
+        exchange.take_reply(max_bytes).map_err(|_| ())
     }
 }
 
@@ -274,6 +291,7 @@ fn verified_reply(reply: &[u8]) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     #[test]
     fn invalid_workspace_replies_cannot_reach_the_native_json_parser() {
@@ -363,6 +381,28 @@ mod tests {
             let poll = r#"{"op":"terminal_poll"}"#;
             assert!(connection.request(Some(2), poll));
             assert_eq!(peer.receive().await?.as_ref(), poll.as_bytes());
+            assert!(connection.request(Some(2), input));
+            assert!(!connection.request(Some(2), input));
+            assert_eq!(peer.receive().await?.as_ref(), input.as_bytes());
+            for reply in [r#"{"ok":true,"revision":1}"#, r#"{"ok":true,"revision":2}"#] {
+                peer.send(reply.as_bytes()).await?;
+            }
+            for revision in [1, 2] {
+                loop {
+                    if let Some(reply) = connection.take_reply(MAX_WORKSPACE_RECORD_BYTES).unwrap()
+                    {
+                        let reply: serde_json::Value = serde_json::from_str(&reply)?;
+                        assert_eq!(reply["revision"], revision);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            assert!(connection.request(Some(2), input));
+            assert!(connection.request(Some(2), input));
+            assert!(!connection.request(Some(2), input));
+            assert_eq!(peer.receive().await?.as_ref(), input.as_bytes());
+            assert_eq!(peer.receive().await?.as_ref(), input.as_bytes());
             peer.close().await?;
             Ok::<_, anyhow::Error>(())
         })

@@ -307,7 +307,7 @@ void DashboardController::cancelPairing() {
 }
 
 void DashboardController::revoke(const QString &id) {
-    if (m_state != "online" || m_inUse) return;
+    if (m_state != "online" || id.isEmpty()) return;
     request({{"op", "revoke"}, {"id", id}});
 }
 
@@ -367,6 +367,7 @@ void DashboardController::readResponse() {
     m_paired = reply.value("paired").toInt();
     m_devices = reply.value("devices").toArray().toVariantList();
     m_inUse = reply.value("in_use").toBool();
+    m_activeDevice = reply.value("active_device").toString();
     m_handoffDevice = reply.value("handoff_device").toString();
     m_remaining = reply.value("invitation_seconds").toInt();
     if (op == "pair") m_qr = "data:image/png;base64," + reply.value("qr").toString();
@@ -396,6 +397,7 @@ void DashboardController::unavailable() {
     m_input.clear();
     m_monitor.clear();
     m_inUse = false;
+    m_activeDevice.clear();
     m_handoffDevice.clear();
     m_paired = 0;
     m_devices.clear();

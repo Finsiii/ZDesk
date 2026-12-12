@@ -153,7 +153,7 @@ internal fun WorkspaceScreen(
                 .then(if (terminal) Modifier else Modifier.padding(horizontal = 14.dp, vertical = 8.dp)),
         ) {
             when (active) {
-                WorkspacePage.Metrics -> MetricsPage(workspace.metrics)
+                WorkspacePage.Metrics -> MetricsPage(workspace.metrics, workspace.processes, workspace::readProcesses)
                 WorkspacePage.Files -> FilesPage(
                     workspace, details.access.filesReadOnly, pickerActive,
                     openTerminal = if (details.access.terminal) ({ page = WorkspacePage.Terminal }) else null,
@@ -676,8 +676,10 @@ private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: M
 private class WorkspaceState(private val handle: Long, private val generation: Int) {
     private data class Pending(val op: String, val path: String, val pageCursor: JSONObject?, val history: Int)
     private data class FolderRequest(val path: String, val after: JSONObject? = null)
-    private var pending: Pending? = null
+    private val requests = ArrayDeque<Pending>()
+    private val pending get() = requests.firstOrNull()
     private var sampledAt = 0L
+    private var processesRequested = false
     private var appliedSize = IntSize.Zero
     private var terminalProfilesLoaded = false
     private var terminalCloseRequested = false
@@ -690,6 +692,8 @@ private class WorkspaceState(private val handle: Long, private val generation: I
     private var transfer by mutableStateOf<WorkspaceTransfer?>(null)
     private var closed = false
     var metrics by mutableStateOf<JSONObject?>(null)
+        private set
+    var processes by mutableStateOf<JSONObject?>(null)
         private set
     var entries by mutableStateOf<List<Entry>>(emptyList())
         private set
@@ -751,6 +755,11 @@ private class WorkspaceState(private val handle: Long, private val generation: I
     fun retryFolder() {
         directoryError = null
         nextDirectory = failedDirectory
+    }
+
+    fun readProcesses() {
+        processesRequested = true
+        wake.trySend(Unit)
     }
 
     fun loadMoreFiles() {
@@ -825,19 +834,24 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         terminalInput.append(text)
         requestedHistory = 0
         terminalActivityAt = SystemClock.elapsedRealtime()
-        if (pending == null && !transferring) updateTerminal()
+        flushTerminalInput()
         wake.trySend(Unit)
     }
 
+    private fun canRequest(op: String) =
+        requests.isEmpty() || (op == "terminal_send" && requests.size == 1 &&
+            (pending?.op == "terminal_poll" || pending?.op == "terminal_send"))
+
     fun request(op: String, args: JSONObject = JSONObject()): Boolean {
         if (closed || (transferring && !isTransfer(op))) return false
-        if (pending != null) {
+        if (!canRequest(op)) {
             if (op != "terminal_poll") error = "A workspace request is in progress. Try again."
             return false
         }
+        if (op.startsWith("terminal_")) args.put("styled_only", true)
         val accepted = NativeCore.workspaceRequest(handle, generation, args.put("op", op).toString())
         if (accepted) {
-            pending = Pending(op, args.optString("path"), args.optJSONObject("after"), args.optInt("scrollback"))
+            requests.addLast(Pending(op, args.optString("path"), args.optJSONObject("after"), args.optInt("scrollback")))
             wake.trySend(Unit)
         }
         else error = "Could not send the workspace request."
@@ -849,7 +863,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
             val waiting = pending
             if (waiting != null) {
                 NativeCore.workspaceReply(handle)?.let { json ->
-                    pending = null
+                    requests.removeFirst()
                     val response = JSONObject(json)
                     if (isTransfer(waiting.op)) {
                         transfer?.reply(waiting.op, response)
@@ -857,6 +871,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                     } else reply(waiting, response, copyClipboard)
                 }
             }
+            if (page == WorkspacePage.Terminal && !terminalCloseRequested) flushTerminalInput()
             if (pending == null && transferring) {
                 transfer?.next()?.let { request(it.getString("op"), it) }
                 updateTransferStatus()
@@ -864,7 +879,9 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                 when (page) {
                     WorkspacePage.Metrics -> {
                         val now = SystemClock.elapsedRealtime()
-                        if (now - sampledAt >= 2_000 && request("metrics")) sampledAt = now
+                        if (processesRequested) {
+                            processesRequested = !request("processes")
+                        } else if (now - sampledAt >= 2_000 && request("metrics")) sampledAt = now
                     }
                     WorkspacePage.Files -> updateFiles()
                     WorkspacePage.Terminal -> updateTerminal()
@@ -933,6 +950,14 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         if (SystemClock.elapsedRealtime() - terminalActivityAt < 2_000) TERMINAL_INTERACTIVE_POLL_MS
         else TERMINAL_IDLE_POLL_MS
 
+    private fun flushTerminalInput() {
+        if (transferring || terminalInput.isEmpty() || !canRequest("terminal_send")) return
+        var end = terminalInput.length.coerceAtMost(680)
+        if (end < terminalInput.length && terminalInput[end - 1].isHighSurrogate()) end--
+        val chunk = terminalInput.substring(0, end)
+        if (request("terminal_send", JSONObject().put("text", chunk))) terminalInput.delete(0, end)
+    }
+
     private fun updateTerminal() {
         when {
             terminalCloseRequested -> {
@@ -940,14 +965,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                 request("terminal_close")
             }
             !terminalActive -> if (!terminalProfilesLoaded) request("terminal_poll")
-            terminalInput.isNotEmpty() -> {
-                // UTF-8 uses up to three bytes per UTF-16 unit, with surrogate pairs using four.
-                var end = terminalInput.length.coerceAtMost(680)
-                if (terminalInput[end - 1].isHighSurrogate()) end--
-                if (end == 0) end = 1
-                val chunk = terminalInput.substring(0, end)
-                if (request("terminal_send", JSONObject().put("text", chunk))) terminalInput.delete(0, end)
-            }
+            terminalInput.isNotEmpty() -> flushTerminalInput()
             requestedHistory != terminalHistory -> pollTerminal()
             terminalSize != appliedSize -> {
                 if (request("terminal_resize", dimensions().put("scrollback", requestedHistory))) appliedSize = terminalSize
@@ -966,6 +984,10 @@ private class WorkspaceState(private val handle: Long, private val generation: I
 
     private fun reply(request: Pending, data: JSONObject, copyClipboard: (String) -> Unit) {
         val op = request.op
+        if (op == "processes") {
+            processes = data
+            return
+        }
         if (op == "list") listingInFlight = false
         if (op == "preview") {
             val document = preview?.takeIf { it.path == request.path } ?: return

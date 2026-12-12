@@ -206,6 +206,10 @@ fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<(
                 run[1] == "ZDesk ☃" && run[2].as_u64().is_some_and(|color| color > 0x800000)
             })
     );
+    let compact = terminal.handle("terminal_poll", &json!({"styled_only": true}))?;
+    assert!(compact["screen"].is_object());
+    assert!(compact.get("view").is_none());
+    assert!(serde_json::to_vec(&compact)?.len() < serde_json::to_vec(&colored)?.len());
     terminal.handle(
         "terminal_send",
         &json!({"text":"sh -c 'printf \"hold%s\\n\" ing; exec sleep 20'\n"}),

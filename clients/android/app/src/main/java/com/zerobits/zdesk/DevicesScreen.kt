@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -207,15 +209,11 @@ internal fun DevicesScreen(
                         Text(page.label, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else if (page == DevicesPage.Devices) {
-                        Surface(
+                        Image(
+                            painterResource(R.drawable.zdesk_icon),
+                            contentDescription = null,
                             modifier = Modifier.padding(start = 6.dp, end = 10.dp).size(if (narrow) 28.dp else 34.dp),
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                DeviceIcon(DeviceGlyph.Display, Modifier.size(20.dp), MaterialTheme.colorScheme.onPrimaryContainer)
-                            }
-                        }
+                        )
                         Text("ZDesk", style = if (narrow) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
                             modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else {
@@ -285,8 +283,8 @@ internal fun DevicesScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text("Devices", Modifier.semantics { heading() },
-                                            style = MaterialTheme.typography.headlineMedium)
+                                        Text("Saved devices", Modifier.semantics { heading() },
+                                            style = MaterialTheme.typography.titleLarge)
                                         val count = if (devices.size == 1) "1 saved" else "${devices.size} saved"
                                         Text(count, style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)

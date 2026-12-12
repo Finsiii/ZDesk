@@ -1,13 +1,46 @@
-# ZDesk
+# <img src="assets/com.zerobits.zdesk.svg" width="36" height="36" alt=""> ZDesk
 
-Native remote access for Linux. ZDesk is a ZeroBits project.
+**Your Linux. Anywhere.** Native remote desktop and workspace for Linux hosts.
+ZDesk is a ZeroBits project in the **0.1.x preview** series.
 
-This workspace supports LAN sessions and outbound rendezvous with STUN and TURN.
-Current build and runtime evidence are in [STATUS.md](STATUS.md).
+## Get connected
 
-The native clients also support independently authorized Workspace sessions
-without screen capture. The workspace can expose metrics, files, terminal, and
-clipboard independently, with permissions set on the host.
+1. On Linux, install and open **ZDesk Dashboard** from the application menu.
+2. Choose **Local network** or **Tailscale**, then **Start host**.
+   For Tailscale, add an account in the dashboard and enroll the phone in the same tailnet.
+3. Under **Pair a phone**, choose the permissions and show the QR.
+4. On Android, open ZDesk, tap **Add device → Scan QR**, and scan the dashboard.
+5. Open **Remote desktop**, **Terminal**, **Files**, or **System monitor**, depending on the permissions granted.
+
+Use **Devices → Remove** on the dashboard to revoke a phone. If that phone has an
+active session, the host closes it. The owner approves capture through the
+Linux desktop portal where required.
+
+[Release downloads](https://github.com/Finsiii/ZDesk/releases)
+· [Release process](docs/deployment/releases.md)
+· [Linux packages](#portable-linux-package)
+· [Android builds](#android)
+· [Benchmarks](docs/benchmarks/linux-release-candidate.md)
+
+| Mode | What it provides |
+| --- | --- |
+| Remote desktop | Native video, audio, remote input, monitor selection, trackpad, and resolution up to 4K UHD where supported |
+| Zero Video workspace | PTY terminal, files, clipboard, resource metrics, and an on-demand process snapshot under host-granted permissions |
+| Connectivity | Native LAN, self-hosted rendezvous with direct or TURN routing, or optional embedded Tailscale |
+
+The physical Android flow has been used over Tailscale across separate Wi-Fi
+networks. Native direct and forced TURN were verified in isolated NAT tests.
+Native Windows validation and additional Linux compositor coverage are still in progress.
+
+The process snapshot shows the host account's processes ordered by resident memory.
+It includes the process name, PID, and memory usage.
+
+## Install from source
+
+Install Rust, CMake, Ninja, Qt 6.5+, GStreamer development packages and Go
+matching `integrations/tsnet/go.mod`. From the repository root, run
+`scripts/install-dashboard-linux.sh`. The installer puts the app in your
+application menu and the service in your user systemd configuration.
 
 ## Linux host and test client
 
@@ -28,7 +61,6 @@ requires a compositor with the RemoteDesktop portal.
 
 To pair Android, run `target/debug/zdesk-host serve --pair control`, then open
 **Scan QR** on the phone. For viewing access, use `--pair view`.
-[Pairing and Tailscale setup](CONNECT.md#pair-android-with-one-qr).
 
 For manual configuration or the Linux test client, generate device identities and
 exchange the public certificates with the device owner on a trusted channel.
@@ -51,7 +83,6 @@ permission dialog. KDE KWin passed video and input tests with both native
 clients. Hyprland 0.56.2 supports view through ScreenCast and control through
 the optional ZDesk plugin. For a manually launched host, load the plugin and
 pass `--wayland --hyprland-input --controller client.cert`.
-[Compatibility and test evidence](STATUS.md).
 
 ```sh
 zdesk-host serve --bind 192.168.1.10:47950 --identity host.identity \
@@ -81,7 +112,7 @@ adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 Use `ZDESK_ANDROID_ABI=arm64-v8a scripts/build-android.sh` for a smaller build
 for most physical Android devices. Use `x86_64` for that architecture, or leave
 the variable unset to package both. Add `ZDESK_BUILD_TSNET=1` to include the
-[embedded Tailscale provider](CONNECT.md#embedded-tailscale-setup).
+embedded Tailscale provider. Enroll the phone from Android settings.
 
 To build a release APK, use `ZDESK_ANDROID_VARIANT=release`. The APK is written
 to `clients/android/app/build/outputs/apk/release/app-release-unsigned.apk`.
@@ -227,14 +258,15 @@ transport binary on Linux with `scripts/test-windows-wine.sh`.
 
 ## Internet connectivity
 
-Android exposes the connection choice on the device screen. See [ZDesk Connect](CONNECT.md) for the available providers and Tailscale feasibility.
+Android exposes the connection choice on the device screen. Use native LAN
+on the same network, a configured Internet profile for direct and TURN
+connections, or Tailscale for devices enrolled in the same tailnet.
 
 Outbound rendezvous supports direct connections and a Coturn fallback.
 `scripts/test-internet.sh direct` and `scripts/test-internet.sh relay` exercise
 those paths in an isolated network fixture. See the
 [public relay setup](docs/deployment/internet.md) for the service units,
-Coturn template, and endpoint profiles. [STATUS.md](STATUS.md) records the
-verified environments.
+Coturn template, and endpoint profiles.
 
 ### Start the Linux host at graphical login
 
@@ -313,7 +345,7 @@ Run the executable with the Qt and GStreamer runtime directories on its path.
 
 Build on the Linux distribution you intend to run on. The archive includes
 the Rust host, Qt client and dashboard, signaling binary, headless launcher,
-desktop entries, and systemd user units. Install compatible Qt, GStreamer and runtime plugins
+desktop entries, and systemd user units. Install compatible Qt, Qt SVG, GStreamer and runtime plugins
 on the destination machine.
 
 ```sh
@@ -340,3 +372,15 @@ checking for existing files, keep `~/.local/bin` on PATH, and run
 show a pairing QR. For removal, stop the service if installed
 and remove the paths listed in the archive. Device certificates and settings
 are stored separately from the installed binaries.
+
+## Cargo workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| `zdesk-protocol` | Wire records and protocol validation |
+| `zdesk-security` | Device identity and credential storage |
+| `zdesk-session` | Bounded workspace request ordering |
+| `zdesk-core` | Shared pairing, signaling, transports, and WebRTC media |
+| `zdesk-host-linux` | Linux daemon, capture, input, encoding, and workspace operations |
+| `zdesk-client` | Shared client lifecycle, native FFI, Android JNI, and CLI |
+| `zdesk-signaling` | Self-hosted rendezvous server |

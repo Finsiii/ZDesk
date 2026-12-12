@@ -50,7 +50,6 @@ install -d "$stage/share/applications" "$stage/share/systemd/user"
 install -m 644 -t "$stage/share/applications" deployment/linux/{com.zerobits.zdesk,com.zerobits.zdesk.dashboard}.desktop
 install -m 644 -t "$stage/share/systemd/user" deployment/systemd/{zdesk-host,zdesk-dashboard-host}.service
 install -D -m 644 README.md "$stage/share/doc/zdesk/README.md"
-install -D -m 644 STATUS.md "$stage/share/doc/zdesk/STATUS.md"
 install -D -m 644 docs/benchmarks/linux-release-candidate.md \
     "$stage/share/doc/zdesk/docs/benchmarks/linux-release-candidate.md"
 install -D -m 644 docs/deployment/internet.md "$stage/share/doc/zdesk/docs/deployment/internet.md"

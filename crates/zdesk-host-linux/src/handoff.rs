@@ -51,6 +51,42 @@ impl Handoff {
             .cloned()
     }
 
+    pub(super) fn active_device(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()?
+            .active
+            .as_ref()
+            .map(|(device, _)| device.clone())
+    }
+
+    pub(super) fn revoke(&self, device: &str) -> Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Session control unavailable"))?;
+        if let Some((active, release)) = &state.active
+            && active == device
+        {
+            release.send_replace(true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate(&self, device: String) -> Result<Active<'_>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Session control unavailable"))?;
+        ensure!(state.active.is_none(), "A session is already active");
+        let (release, released) = watch::channel(false);
+        state.active = Some((device, release));
+        Ok(Active {
+            handoff: self,
+            released,
+        })
+    }
+
     pub(super) fn approve(&self, device: &str) -> Result<()> {
         let state = self
             .state
@@ -71,17 +107,7 @@ impl Handoff {
 
 impl<'a> Waiting<'a> {
     pub(super) fn activate(self) -> Result<Active<'a>> {
-        let mut state = self
-            .handoff
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Handoff unavailable"))?;
-        let (release, released) = watch::channel(false);
-        state.active = Some((self.device.clone(), release));
-        Ok(Active {
-            handoff: self.handoff,
-            released,
-        })
+        self.handoff.activate(self.device.clone())
     }
 }
 
@@ -125,6 +151,20 @@ pub(super) async fn run<T, F: Future<Output = T>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revocation_only_releases_the_selected_device() -> Result<()> {
+        let handoff = Handoff::default();
+        let mut active = handoff.activate("phone".into())?;
+        handoff.revoke("other")?;
+        assert!(!active.released.has_changed()?);
+        handoff.revoke("phone")?;
+        assert!(*active.released.borrow_and_update());
+        assert_eq!(handoff.active_device().as_deref(), Some("phone"));
+        drop(active);
+        assert!(handoff.active_device().is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn owner_approves_only_the_distinct_waiting_device() -> Result<()> {

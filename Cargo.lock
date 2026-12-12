@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3928,11 +3928,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zdesk-core",
+ "zdesk-session",
 ]
 
 [[package]]
 name = "zdesk-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3955,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-host-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3986,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -3996,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-security"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -4009,8 +4010,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "zdesk-session"
+version = "0.1.1"
+
+[[package]]
 name = "zdesk-signaling"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

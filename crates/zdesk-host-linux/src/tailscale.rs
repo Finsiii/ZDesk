@@ -102,13 +102,19 @@ pub(super) async fn serve(
                         tracing::debug!("authorized Tailscale connection timed out waiting for the active session");
                         return;
                     };
+                    let active = match sessions.activate(&tls, wait) {
+                        Ok(active) => active,
+                        Err(error) => {
+                            tracing::warn!(%error, "Tailscale session admission failed");
+                            return;
+                        }
+                    };
                     let Ok(grant) = signaling.signaling().and_then(|current| current.session_grant(&tls)) else {
                         tracing::debug!("paired permissions changed before Tailscale session admission");
                         return;
                     };
                     let result = async {
                         let overlay = OverlayTransport::new(remote, node.datagrams(remote)?)?;
-                        let active = wait.map(handoff::Waiting::activate).transpose()?;
                         handoff::run(active, stopped, |stopped| {
                             run_session(tls, grant, overlay, &sessions, stopped)
                         }).await

@@ -1,0 +1,4 @@
+[package]
+name = "zdesk-session"
+version.workspace = true
+edition.workspace = true

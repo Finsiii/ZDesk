@@ -4,5 +4,6 @@ Name=ZDesk
 Comment=Connect to an authorized Linux desktop or workspace
 Exec=zdesk-desktop
 TryExec=zdesk-desktop
+Icon=com.zerobits.zdesk
 Terminal=false
 Categories=Network;RemoteAccess;

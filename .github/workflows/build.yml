@@ -1,0 +1,126 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v0.1.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: '3'
+  RUSTUP_TOOLCHAIN: '1.98.0'
+  CMAKE_BUILD_PARALLEL_LEVEL: '3'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+          arch: linux_gcc_64
+      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: integrations/tsnet/go.mod
+          cache-dependency-path: integrations/tsnet/go.sum
+      - name: Install build and X11 fixture dependencies
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+            xvfb xauth xterm xdotool jq libgl-dev libxkbcommon-x11-0
+      - name: Rust tests and desktop handoff fixture
+        run: |
+          cargo fmt --all --check
+          cargo test --locked --workspace
+          scripts/test-desktop-handoff.sh
+          scripts/test-workspace.sh cli
+      - name: Build Linux bundle
+        env:
+          ZDESK_PACKAGE_TSNET: '1'
+        run: |
+          cargo build --locked --workspace --release --lib --bins
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$(target/release/zdesk-host --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
+          fi
+          scripts/package-linux.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-x86_64
+          path: |
+            target/distribution/*.tar.gz
+            target/distribution/*.sha256
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version-file: integrations/tsnet/go.mod
+          cache-dependency-path: integrations/tsnet/go.sum
+      - name: Install SDK and Rust targets
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add x86_64-linux-android aarch64-linux-android
+          sdkmanager 'platforms;android-36' 'ndk;27.0.12077973' 'build-tools;36.0.0'
+      - name: Build Android release candidate
+        env:
+          ZDESK_ANDROID_VARIANT: release
+          ZDESK_BUILD_TSNET: '1'
+        run: |
+          scripts/build-android.sh
+          apk=clients/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" |
+              awk -v required="versionName='${GITHUB_REF_NAME#v}'" 'NR==1 { if (!index($0, required)) exit 1 }'
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-unsigned
+          path: clients/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check the lockfile against RustSec
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo install --locked --version 0.23.0 cargo-audit
+          cargo audit --deny yanked --ignore RUSTSEC-2026-0620
+
+  windows-core:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Native client core tests
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          cargo test --locked -p zdesk-client --lib

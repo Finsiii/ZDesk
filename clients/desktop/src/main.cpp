@@ -4,6 +4,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
+#include <QIcon>
 #include <QQuickStyle>
 #include <QStandardPaths>
 
@@ -18,6 +19,8 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("ZeroBits"));
     QApplication::setApplicationName(QStringLiteral("ZDesk"));
+    QApplication::setDesktopFileName(QStringLiteral("com.zerobits.zdesk"));
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/brand/com.zerobits.zdesk.svg")));
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QCommandLineParser arguments;
     arguments.addHelpOption();

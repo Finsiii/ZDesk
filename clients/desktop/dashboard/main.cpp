@@ -2,6 +2,7 @@
 
 #include <QGuiApplication>
 #include <QFontDatabase>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -14,6 +15,7 @@ int main(int argc, char **argv) {
     QGuiApplication::setOrganizationName(QStringLiteral("ZeroBits"));
     QGuiApplication::setApplicationName(QStringLiteral("ZDesk Dashboard"));
     QGuiApplication::setDesktopFileName(QStringLiteral("com.zerobits.zdesk.dashboard"));
+    QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/brand/com.zerobits.zdesk.svg")));
     const auto families = QFontDatabase::applicationFontFamilies(
         QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/instrument_sans.ttf")));
     if (!families.isEmpty()) app.setFont(QFont(families.first()));

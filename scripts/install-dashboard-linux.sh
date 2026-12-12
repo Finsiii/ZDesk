@@ -5,6 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 prefix="$HOME/.local"
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
 desktop="${XDG_DATA_HOME:-$prefix/share}/applications"
+icons="${XDG_DATA_HOME:-$prefix/share}/icons/hicolor/scalable/apps"
 bridge="$PWD/target/tsnet/libzdesk_tsnet.so"
 
 cargo build --locked --release -p zdesk-host-linux -p zdesk-client -j "${CARGO_BUILD_JOBS:-2}"
@@ -28,6 +29,7 @@ install -D -m 644 deployment/systemd/zdesk-dashboard-host.service \
 
 entry="$desktop/com.zerobits.zdesk.dashboard.desktop"
 install -d "$desktop"
+install -D -m 644 assets/com.zerobits.zdesk.svg "$icons/com.zerobits.zdesk.svg"
 sed -e "s|^Exec=.*|Exec=\"$prefix/bin/zdesk-dashboard\"|" \
     -e "/^TryExec=/d" deployment/linux/com.zerobits.zdesk.dashboard.desktop > "$entry"
 systemctl --user daemon-reload

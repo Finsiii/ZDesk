@@ -23,6 +23,7 @@ class DashboardController final : public QObject {
     Q_PROPERTY(int paired READ paired NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(bool inUse READ inUse NOTIFY changed)
+    Q_PROPERTY(QString activeDevice READ activeDevice NOTIFY changed)
     Q_PROPERTY(QString handoffDevice READ handoffDevice NOTIFY changed)
     Q_PROPERTY(QString qr READ qr NOTIFY changed)
     Q_PROPERTY(int remaining READ remaining NOTIFY changed)
@@ -52,6 +53,7 @@ public:
     int paired() const { return m_paired; }
     QVariantList devices() const { return m_devices; }
     bool inUse() const { return m_inUse; }
+    QString activeDevice() const { return m_activeDevice; }
     QString handoffDevice() const { return m_handoffDevice; }
     QString qr() const { return m_qr; }
     int remaining() const { return m_remaining; }
@@ -125,6 +127,7 @@ private:
     QString m_input;
     QString m_monitor;
     QString m_handoffDevice;
+    QString m_activeDevice;
     QString m_qr;
     QString m_message;
     QString m_pending;

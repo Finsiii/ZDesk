@@ -80,7 +80,11 @@ impl Terminal {
         let snapshot = if active && op == "terminal_poll" && revision == Some(pty.revision) {
             json!({"active": true, "unchanged": true})
         } else {
-            pty.snapshot(active, scrollback)
+            pty.snapshot(
+                active,
+                scrollback,
+                request["styled_only"].as_bool().unwrap_or(false),
+            )
         };
         if !active {
             drop(self.0.take());
@@ -344,22 +348,16 @@ impl Pty {
         }
     }
 
-    fn snapshot(&mut self, active: bool, scrollback: usize) -> Value {
+    fn snapshot(&mut self, active: bool, scrollback: usize, styled_only: bool) -> Value {
         self.parser.screen_mut().set_scrollback(scrollback);
         let screen = self.parser.screen();
-        let view = screen.contents();
-        let truncated = view.len() > MAX_VIEW_BYTES;
-        let view = if truncated {
-            let tail = &view[view.ceil_char_boundary(view.len() - MAX_VIEW_BYTES)..];
-            tail.split_once('\n')
-                .map_or(tail, |(_, full_lines)| full_lines)
-        } else {
-            &view
-        };
         let mut reply = json!({
-            "view": view, "active": active, "truncated": truncated,
+            "active": active, "truncated": false,
             "shell": self.shell, "scrollback": screen.scrollback(), "revision": self.revision,
         });
+        if !styled_only {
+            append_plain_view(&mut reply, screen);
+        }
         if let Some(screen) = styled_screen(screen) {
             reply["screen"] = json!(screen);
             if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() > MAX_STYLED_RESPONSE)
@@ -368,9 +366,26 @@ impl Pty {
                 fields.remove("screen");
             }
         }
+        if styled_only && reply.get("screen").is_none() {
+            append_plain_view(&mut reply, screen);
+        }
         self.parser.screen_mut().set_scrollback(0);
         reply
     }
+}
+
+fn append_plain_view(reply: &mut Value, screen: &vt100::Screen) {
+    let view = screen.contents();
+    let truncated = view.len() > MAX_VIEW_BYTES;
+    let view = if truncated {
+        let tail = &view[view.ceil_char_boundary(view.len() - MAX_VIEW_BYTES)..];
+        tail.split_once('\n')
+            .map_or(tail, |(_, full_lines)| full_lines)
+    } else {
+        &view
+    };
+    reply["view"] = json!(view);
+    reply["truncated"] = json!(truncated);
 }
 
 #[derive(Serialize)]
