@@ -36,8 +36,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -225,6 +223,7 @@ internal fun DevicesScreen(
                             modifier = Modifier.weight(1f).padding(start = 8.dp))
                     }
                     if (page == DevicesPage.Devices) {
+                        if (devices.isNotEmpty()) DeviceIconButton(DeviceGlyph.Search, "Search", ::search)
                         DeviceIconButton(DeviceGlyph.Add, "Add device") { pair(HostDevice("", "", "")) }
                     } else if (page in primaryPages) {
                         DeviceIconButton(DeviceGlyph.Search, "Search", ::search)
@@ -256,14 +255,6 @@ internal fun DevicesScreen(
                         }
                         when (screen) {
                             DevicesPage.Devices -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("Devices", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-                                    if (devices.isNotEmpty()) {
-                                        val count = if (devices.size == 1) "1 saved host" else "${devices.size} saved hosts"
-                                        Text(count, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                                DeviceSearchShortcut(::search)
                                 if (devices.isEmpty()) {
                                     Surface(
                                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -273,7 +264,8 @@ internal fun DevicesScreen(
                                         Column(Modifier.fillMaxWidth().padding(if (narrow) 14.dp else 20.dp),
                                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                             DeviceIcon(DeviceGlyph.Display, color = MaterialTheme.colorScheme.primary)
-                                            Text("Connect your first device", style = MaterialTheme.typography.titleLarge)
+                                            Text("Connect to your Linux computer", Modifier.semantics { heading() },
+                                                style = MaterialTheme.typography.headlineSmall)
                                             Text("Scan the pairing QR code shown by your Linux host.",
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             Button(
@@ -287,7 +279,22 @@ internal fun DevicesScreen(
                                             TextButton(onClick = { pair(draft) }) { Text("Other ways to connect") }
                                         }
                                     }
-                                } else DeviceList(devices, highlightFirst = true, health = health, open = ::show)
+                                } else {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(top = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("Devices", Modifier.semantics { heading() },
+                                            style = MaterialTheme.typography.headlineMedium)
+                                        val count = if (devices.size == 1) "1 saved" else "${devices.size} saved"
+                                        Text(count, style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    SettingsGroup {
+                                        DeviceList(devices, highlightFirst = false, health = health, open = ::show)
+                                    }
+                                }
                             }
                             DevicesPage.Activity -> {
                                 Text("Recent connections", style = MaterialTheme.typography.titleLarge)
@@ -442,31 +449,6 @@ internal fun DevicesScreen(
             },
             dismissButton = { TextButton(onClick = { forgetIndex = -1 }) { Text("Cancel") } },
         )
-    }
-}
-
-@Composable
-private fun DeviceSearchShortcut(open: () -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        onClick = open,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.medium,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Row(
-            Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 8.dp)
-                .semantics {
-                    role = Role.Button
-                    contentDescription = "Search"
-                },
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DeviceIcon(DeviceGlyph.Search, Modifier.size(19.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("Search devices or commands", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium)
-        }
     }
 }
 

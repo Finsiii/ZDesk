@@ -14,10 +14,8 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
-use crate::{
-    identity::{Identity, SERVER_NAME},
-    rtc::WorkspaceAccess,
-};
+use crate::{identity::Identity, rtc::WorkspaceAccess};
+use zdesk_security::SERVER_NAME;
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const ALPN: &[u8] = b"zdesk-lan/1";
@@ -139,12 +137,10 @@ impl SignalingServer {
             }
         }
         let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let (certificates, private_key) = identity.tls_credentials();
         let mut config = ServerConfig::builder_with_protocol_versions(&[&TLS13])
             .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![identity.certificate.clone()],
-                identity.private_key.clone_key(),
-            )?;
+            .with_single_cert(certificates, private_key)?;
         if !peers.is_empty() {
             config.alpn_protocols.push(alpn.to_vec());
         }
@@ -201,7 +197,7 @@ impl SignalingServer {
         self.acceptor.config().clone()
     }
 
-    pub(crate) fn session_grant<S>(&self, tls: &server::TlsStream<S>) -> Result<SessionGrant> {
+    pub fn session_grant<S>(&self, tls: &server::TlsStream<S>) -> Result<SessionGrant> {
         let connection = tls.get_ref().1;
         let leaf = connection
             .peer_certificates()
@@ -266,12 +262,10 @@ pub(crate) async fn connect_with_protocol<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<client::TlsStream<S>> {
     let mut roots = RootCertStore::empty();
     roots.add(pinned.clone())?;
+    let (certificates, private_key) = identity.tls_credentials();
     let mut config = ClientConfig::builder_with_protocol_versions(&[&TLS13])
         .with_root_certificates(roots)
-        .with_client_auth_cert(
-            vec![identity.certificate.clone()],
-            identity.private_key.clone_key(),
-        )?;
+        .with_client_auth_cert(certificates, private_key)?;
     config.alpn_protocols = vec![alpn.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     let tls = timeout(

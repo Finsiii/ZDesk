@@ -35,6 +35,9 @@ enum Request {
         terminal: bool,
     },
     Cancel,
+    Revoke {
+        id: String,
+    },
 }
 
 pub(super) struct Control {
@@ -128,6 +131,14 @@ impl Control {
                 self.pairing.cancel_invitation()?;
                 self.status()
             }
+            Request::Revoke { id } => {
+                let _idle = self
+                    .session
+                    .try_acquire()
+                    .context("End the active session before removing a pairing")?;
+                self.pairing.revoke(&id)?;
+                self.status()
+            }
             Request::Pair {
                 control,
                 metrics,
@@ -164,13 +175,14 @@ impl Control {
     }
 
     fn status(&self) -> Result<Value> {
-        let (paired, invitation) = self.pairing.local_status()?;
+        let (devices, invitation) = self.pairing.local_status()?;
         Ok(json!({
             "ok": true,
             "transport": if self.invite.tailnet { "tailnet" } else { "lan" },
             "tailnet_account": self.tailnet_account,
             "address": self.address,
-            "paired": paired,
+            "paired": devices.len(),
+            "devices": devices,
             "in_use": self.session.available_permits() == 0,
             "invitation_seconds": invitation.map_or(0, |time| time.as_millis().div_ceil(1000)),
             "file_root": self.invite.file_scope,

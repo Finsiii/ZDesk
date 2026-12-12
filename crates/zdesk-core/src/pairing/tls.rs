@@ -22,12 +22,10 @@ const MAX_CERT_BYTES: usize = 6 * 1024;
 pub(super) fn config(identity: &Identity) -> Result<Arc<ServerConfig>> {
     let builder = ServerConfig::builder_with_protocol_versions(&[&TLS13]);
     let verifier = PairingVerifier(builder.crypto_provider().clone());
+    let (certificates, private_key) = identity.tls_credentials();
     let mut config = builder
         .with_client_cert_verifier(Arc::new(verifier))
-        .with_single_cert(
-            vec![identity.certificate.clone()],
-            identity.private_key.clone_key(),
-        )?;
+        .with_single_cert(certificates, private_key)?;
     config.alpn_protocols.push(ALPN.to_vec());
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))

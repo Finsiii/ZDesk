@@ -109,9 +109,11 @@ internal fun SessionIcon(
 }
 
 @Composable
-internal fun SessionIconButton(glyph: SessionGlyph, label: String, onClick: () -> Unit) {
+internal fun SessionIconButton(
+    glyph: SessionGlyph, label: String, tint: Color = MaterialTheme.colorScheme.onSurface, onClick: () -> Unit,
+) {
     IconButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = label }) {
-        SessionIcon(glyph)
+        SessionIcon(glyph, tint = tint)
     }
 }
 

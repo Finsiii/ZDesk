@@ -10,12 +10,12 @@ use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, PKCS_ECDSA_P256
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const SERVER_NAME: &str = "zdesk.invalid";
+pub const SERVER_NAME: &str = "zdesk.invalid";
 const MAX_IDENTITY_BYTES: u64 = 16 * 1024;
 
 pub struct Identity {
-    pub(crate) certificate: CertificateDer<'static>,
-    pub(crate) private_key: PrivateKeyDer<'static>,
+    certificate: CertificateDer<'static>,
+    private_key: PrivateKeyDer<'static>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +53,14 @@ impl Identity {
         STANDARD_NO_PAD.encode(&self.certificate)
     }
 
+    pub fn certificate(&self) -> CertificateDer<'static> {
+        self.certificate.clone()
+    }
+
+    pub fn tls_credentials(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        (vec![self.certificate()], self.private_key.clone_key())
+    }
+
     pub fn write_new(&self, path: &Path) -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -80,7 +88,14 @@ impl Identity {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let file = fs::File::open(path).context("open private identity file")?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).context("open private identity file")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -125,5 +140,23 @@ impl Identity {
             }
             existing => existing,
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_identity_symlinks_and_non_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("identity");
+        let link = directory.path().join("symlink");
+        Identity::generate()?.write_new(&path)?;
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(Identity::load(&link).is_err());
+        assert!(Identity::load(directory.path()).is_err());
+        assert!(Identity::load(&path).is_ok());
+        Ok(())
     }
 }

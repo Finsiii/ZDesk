@@ -23,6 +23,8 @@ def options():
     parser.add_argument("--controller", type=Path, action="append", default=[])
     parser.add_argument("--viewer", type=Path, action="append", default=[])
     parser.add_argument("--size", default="1280x720", help="stream and display size")
+    parser.add_argument("--private", action="store_true",
+                        help="run the application with temporary storage and an isolated network")
     parser.add_argument("application", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.application[:1] == ["--"]:
@@ -105,6 +107,46 @@ def wait_for_exit(children):
                 os.close(descriptor)
 
 
+def private_application(env, app):
+    display = env["DISPLAY"]
+    socket = f"/tmp/.X11-unix/X{display[1:]}"
+    config = Path(env["XAUTHORITY"]).parent
+    uid, gid = os.getuid(), os.getgid()
+    etc = {
+        "machine-id": secrets.token_hex(16) + "\n",
+        "passwd": f"zdesk:x:{uid}:{gid}:ZDesk:/home/zdesk:/bin/sh\n",
+        "group": f"zdesk:x:{gid}:\n",
+    }
+    command = [
+        "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--dir", "/home/zdesk", "--perms", "0700", "--dir", "/run/user",
+        "--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local",
+        "--ro-bind", socket, socket,
+        "--ro-bind", env["XAUTHORITY"], "/run/zdesk-xauthority",
+    ]
+    for name, contents in etc.items():
+        path = config / name
+        path.write_text(contents)
+        command.extend(("--ro-bind", str(path), f"/etc/{name}"))
+    for name in ("/bin", "/sbin", "/lib", "/lib64"):
+        path = Path(name)
+        if path.is_symlink():
+            command.extend(("--symlink", os.readlink(path), name))
+        elif path.is_dir():
+            command.extend(("--ro-bind", name, name))
+    for name in ("/etc/ld.so.cache", "/etc/fonts"):
+        if Path(name).exists():
+            command.extend(("--ro-bind", name, name))
+    for key, value in {
+        "HOME": "/home/zdesk", "XDG_RUNTIME_DIR": "/run/user", "PATH": "/usr/bin:/bin",
+        "DISPLAY": display, "XAUTHORITY": "/run/zdesk-xauthority", "XDG_SESSION_TYPE": "x11",
+        "QT_X11_NO_MITSHM": "1", "LANG": "C.UTF-8",
+    }.items():
+        command.extend(("--setenv", key, value))
+    return [*command, "--chdir", "/home/zdesk", "--", "dbus-run-session", "--", *app]
+
+
 def run(args, host, directory):
     env = os.environ.copy()
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS",
@@ -123,9 +165,9 @@ def run(args, host, directory):
                 host_args.extend((flag, str(path)))
         print(f"ZDesk workspace display {display} ({args.width}x{args.height})", file=sys.stderr, flush=True)
         children.append(subprocess.Popen(host_args, env=env, start_new_session=True))
-        children.append(subprocess.Popen(
-            ["dbus-run-session", "--", *args.application], env=env, start_new_session=True,
-        ))
+        application = (private_application(env, args.application) if args.private
+                       else ["dbus-run-session", "--", *args.application])
+        children.append(subprocess.Popen(application, env=env, start_new_session=True))
         return wait_for_exit(children)
     finally:
         # A second interrupt during cleanup must not leave the display or host running.
@@ -146,7 +188,8 @@ def main():
     host = str(sibling) if os.access(sibling, os.X_OK) else shutil.which("zdesk-host")
     if host is None:
         raise RuntimeError("zdesk-host is required next to the launcher or on PATH")
-    for tool in ("Xvfb", "xauth", "dbus-run-session"):
+    tools = ("Xvfb", "xauth", "dbus-run-session", "bwrap") if args.private else ("Xvfb", "xauth", "dbus-run-session")
+    for tool in tools:
         if not shutil.which(tool):
             raise RuntimeError(f"{tool} is required")
     signal.signal(signal.SIGTERM, interrupt)

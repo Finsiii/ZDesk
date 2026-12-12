@@ -13,7 +13,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
-use ring::{hmac, rand};
+use ring::{digest, hmac, rand};
 use rustls::{ServerConfig, pki_types::CertificateDer};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -104,6 +104,13 @@ pub struct PairingHost {
     enrollment_config: Arc<ServerConfig>,
 }
 
+#[derive(Serialize)]
+pub struct PairedDeviceInfo {
+    id: String,
+    control: bool,
+    workspace: WorkspaceAccess,
+}
+
 struct HostState {
     identity: Arc<Identity>,
     desktop: Vec<Trust>,
@@ -185,13 +192,36 @@ impl PairingHost {
         Ok(!self.state.desktop.is_empty() || !state.roster.peers().is_empty())
     }
 
-    pub fn local_status(&self) -> Result<(usize, Option<Duration>)> {
+    pub fn local_status(&self) -> Result<(Vec<PairedDeviceInfo>, Option<Duration>)> {
         let state = self.state.enrollment.lock().map_err(|_| state_error())?;
         let remaining = state
             .invitation
             .as_ref()
             .and_then(|invitation| invitation.expires.checked_duration_since(Instant::now()));
-        Ok((state.roster.peers().len(), remaining))
+        let devices = state
+            .roster
+            .peers()
+            .iter()
+            .map(|peer| PairedDeviceInfo {
+                id: device_id(&peer.desktop.certificate),
+                control: peer.desktop.control,
+                workspace: effective_access(peer, self.state.file_scope.as_deref()),
+            })
+            .collect();
+        Ok((devices, remaining))
+    }
+
+    pub fn revoke(&self, id: &str) -> Result<()> {
+        let mut enrollment = self.state.enrollment.lock().map_err(|_| state_error())?;
+        let mut peers = enrollment.roster.peers().to_vec();
+        let index = peers
+            .iter()
+            .position(|peer| device_id(&peer.desktop.certificate) == id)
+            .context("That pairing is no longer on this host")?;
+        peers.remove(index);
+        self.state.store_roster(&mut enrollment, peers)?;
+        enrollment.invitation = None;
+        Ok(())
     }
 
     pub fn cancel_invitation(&self) -> Result<()> {
@@ -241,7 +271,7 @@ impl PairingHost {
         });
         Ok(PairingLink {
             address,
-            certificate: self.state.identity.certificate.clone(),
+            certificate: self.state.identity.certificate(),
             token,
         })
     }
@@ -363,18 +393,24 @@ impl HostState {
             } else {
                 peers.push(grant);
             }
-            let signaling = build_signaling(
-                &self.identity,
-                &self.desktop,
-                &self.workspace,
-                &self.audio,
-                &peers,
-                self.file_scope.as_deref(),
-            )?;
-            enrollment.roster.store(peers)?;
-            *self.signaling.write().map_err(|_| state_error())? = signaling;
+            self.store_roster(&mut enrollment, peers)?;
         }
         enrollment.invitation = None;
+        Ok(())
+    }
+
+    fn store_roster(&self, enrollment: &mut Enrollment, peers: Vec<PairedDevice>) -> Result<()> {
+        let signaling = build_signaling(
+            &self.identity,
+            &self.desktop,
+            &self.workspace,
+            &self.audio,
+            &peers,
+            self.file_scope.as_deref(),
+        )?;
+        let mut current = self.signaling.write().map_err(|_| state_error())?;
+        enrollment.roster.store(peers)?;
+        *current = signaling;
         Ok(())
     }
 }
@@ -415,13 +451,7 @@ fn build_signaling(
         if !desktop.iter().any(|peer| &peer.certificate == certificate) {
             peers.push(paired.desktop.clone());
         }
-        let mut access = paired.workspace;
-        if file_scope.is_none() || paired.file_scope.as_deref() != file_scope {
-            access.files = false;
-            access.files_read_only = false;
-        } else if file_scope == Some(Path::new("/")) {
-            access.files_read_only = access.files;
-        }
+        let access = effective_access(paired, file_scope);
         if access.has_any()
             && !workspace
                 .iter()
@@ -439,6 +469,18 @@ fn build_signaling(
     let signaling = SignalingServer::with_workspace(identity, peers, workspace)?
         .with_audio_access(audio.to_vec())?;
     Ok(Some(Arc::new(signaling)))
+}
+
+fn effective_access(peer: &PairedDevice, file_scope: Option<&Path>) -> WorkspaceAccess {
+    let mut access = peer.workspace;
+    access.files &= file_scope.is_some() && peer.file_scope.as_deref() == file_scope;
+    access.files_read_only =
+        access.files && (access.files_read_only || file_scope == Some(Path::new("/")));
+    access
+}
+
+fn device_id(certificate: &CertificateDer<'_>) -> String {
+    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, certificate.as_ref()))
 }
 
 fn validate_address(address: SocketAddr) -> Result<()> {
@@ -468,6 +510,61 @@ fn state_error() -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn removing_a_pairing_rejects_its_pending_and_future_sessions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let roster = directory.path().join("paired.json");
+        let identity = Arc::new(Identity::generate()?);
+        let client = Identity::generate()?;
+        let owner = Identity::generate()?;
+        let make_host = || {
+            PairingHost::new(
+                identity.clone(),
+                vec![Trust {
+                    certificate: owner.certificate(),
+                    control: true,
+                }],
+                vec![],
+                vec![],
+                roster.clone(),
+                None,
+            )
+        };
+        let host = make_host()?;
+        let link = host.invite(
+            "192.168.1.10:47950".parse()?,
+            true,
+            WorkspaceAccess::default(),
+        )?;
+        let (a, b) = tokio::io::duplex(16_384);
+        let (granted, joined) = tokio::join!(host.accept(a), redeem(&link, &client, b));
+        assert!(granted?.is_none());
+        joined?;
+        let (a, b) = tokio::io::duplex(16_384);
+        let (accepted, connection) = tokio::join!(
+            host.accept(a),
+            connect_with_protocol(b, &client, identity.certificate(), ALPN),
+        );
+        let (accepted, _) = accepted?.context("missing session")?;
+        let _connection = connection?;
+        let (devices, _) = host.local_status()?;
+        host.revoke(&devices[0].id)?;
+        assert!(host.signaling()?.session_grant(&accepted).is_err());
+        drop(host);
+
+        let host = make_host()?;
+        assert!(host.local_status()?.0.is_empty());
+        for (client, allowed) in [(&client, false), (&owner, true)] {
+            let (a, b) = tokio::io::duplex(16_384);
+            let (accepted, _) = tokio::join!(
+                host.accept(a),
+                connect_with_protocol(b, client, identity.certificate(), ALPN),
+            );
+            assert_eq!(accepted.is_ok(), allowed);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn qr_workspace_grants_survive_restart_and_stay_bound_to_the_shared_folder() -> Result<()>

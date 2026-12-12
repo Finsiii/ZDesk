@@ -4,6 +4,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -251,6 +252,11 @@ void DashboardController::cancelPairing() {
     request({{"op", "cancel"}});
 }
 
+void DashboardController::revoke(const QString &id) {
+    if (m_state != "online" || m_inUse) return;
+    request({{"op", "revoke"}, {"id", id}});
+}
+
 void DashboardController::request(const QJsonObject &command) {
     const auto op = command.value("op").toString();
     if (!m_pending.isEmpty()) {
@@ -283,7 +289,8 @@ void DashboardController::readResponse() {
         return;
     }
     if (!reply.value("ok").toBool()) {
-        setMessage(reply.value("error").toString(tr("The host rejected the request.")), true);
+        setMessage(reply.value("error").toString(tr("The host rejected the request.")), true,
+            op == "revoke" ? Devices : Computer);
         return;
     }
 
@@ -297,6 +304,7 @@ void DashboardController::readResponse() {
     m_address = reply.value("address").toString();
     m_fileRoot = reply.value("file_root").toString();
     m_paired = reply.value("paired").toInt();
+    m_devices = reply.value("devices").toArray().toVariantList();
     m_inUse = reply.value("in_use").toBool();
     m_remaining = reply.value("invitation_seconds").toInt();
     if (op == "pair") m_qr = "data:image/png;base64," + reply.value("qr").toString();
@@ -307,6 +315,7 @@ void DashboardController::readResponse() {
     else if (invitationFinished && op != "cancel") setMessage(tr("The pairing invitation was used or expired."));
     else if (op == "cancel") setMessage(tr("Pairing invitation canceled."));
     else if (op == "pair") setMessage({});
+    else if (op == "revoke") setMessage(tr("Pairing removed."), false, Devices);
     else emit changed();
 }
 
@@ -323,6 +332,7 @@ void DashboardController::unavailable() {
     m_fileRoot.clear();
     m_inUse = false;
     m_paired = 0;
+    m_devices.clear();
     m_qr.clear();
     m_remaining = 0;
     m_poll.stop();

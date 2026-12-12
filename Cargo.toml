@@ -2,6 +2,7 @@
 members = [
     "crates/zdesk-core",
     "crates/zdesk-protocol",
+    "crates/zdesk-security",
     "crates/zdesk-host-linux",
     "crates/zdesk-client",
     "servers/signaling",
@@ -29,6 +30,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webrtc = "0.17.1"
 zdesk-core = { path = "crates/zdesk-core" }
 zdesk-protocol = { path = "crates/zdesk-protocol" }
+zdesk-security = { path = "crates/zdesk-security" }
 
 [profile.dev]
 debug = 0

@@ -1,4 +1,6 @@
-pub mod identity;
+pub mod identity {
+    pub use zdesk_security::{Identity, decode_certificate};
+}
 pub mod input_queue;
 pub mod lan_link;
 pub mod pairing;

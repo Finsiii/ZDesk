@@ -665,7 +665,7 @@ async fn serve(
                         result = server.accept(socket, lan_pairing) => result,
                         _ = stopped.changed() => return Ok(()),
                     };
-                    let (mut tls, grant) = match authenticated {
+                    let (mut tls, _) = match authenticated {
                         Ok(Some(value)) => value,
                         Ok(None) => {
                             tracing::info!("a new ZDesk device was paired");
@@ -683,6 +683,10 @@ async fn serve(
                     drop(handshake);
                     let Ok(_lease) = admitted else {
                         tracing::debug!("authorized connection timed out waiting for the active session");
+                        return Ok(());
+                    };
+                    let Ok(grant) = server.signaling().and_then(|current| current.session_grant(&tls)) else {
+                        tracing::debug!("paired permissions changed before session admission");
                         return Ok(());
                     };
                     let result = match grant {

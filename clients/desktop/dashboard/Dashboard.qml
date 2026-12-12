@@ -32,6 +32,16 @@ ApplicationWindow {
     readonly property string hostLabel: online ? (host.inUse ? qsTr("Session active") : qsTr("Ready for connections"))
         : offline ? qsTr("Host stopped") : host.state === "starting" ? qsTr("Starting host…") : qsTr("Stopping host…")
 
+    function permissions(device) {
+        const workspace = device.workspace
+        const labels = [device.control ? qsTr("View and control") : qsTr("View screen")]
+        if (workspace.metrics) labels.push(qsTr("Metrics"))
+        if (workspace.files) labels.push(workspace.files_read_only ? qsTr("Read files") : qsTr("Manage files"))
+        if (workspace.terminal) labels.push(qsTr("Terminal"))
+        if (workspace.clipboard) labels.push(qsTr("Clipboard"))
+        return labels.join("  ·  ")
+    }
+
     palette.window: window.color
     palette.windowText: ink
     palette.text: ink
@@ -295,10 +305,10 @@ ApplicationWindow {
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 14
-                spacing: 5
+                spacing: 6
                 RowLayout {
                     Layout.topMargin: 11
-                    Layout.bottomMargin: 21
+                    Layout.bottomMargin: 26
                     spacing: 10
                     Rectangle {
                         Layout.preferredWidth: 32
@@ -313,19 +323,6 @@ ApplicationWindow {
                 Nav { index: 1; text: qsTr("Devices"); symbol: "devices" }
                 Nav { index: 2; text: qsTr("Tailscale"); symbol: "network" }
                 Item { Layout.fillHeight: true }
-                Rule {}
-                RowLayout {
-                    Layout.margins: 7
-                    spacing: 7
-                    Rectangle {
-                        width: 7; height: 7; radius: 4
-                        color: window.online ? window.ready : window.outline
-                    }
-                    Body {
-                        text: window.online ? qsTr("Host online") : window.offline ? qsTr("Host offline") : qsTr("Host busy")
-                        font.pixelSize: 13
-                    }
-                }
             }
         }
 
@@ -342,10 +339,10 @@ ApplicationWindow {
 
                 ColumnLayout {
                     id: content
-                    width: Math.min(parent.width - 48, 980)
+                    width: Math.min(parent.width - (window.width < 920 ? 36 : 88), 950)
                     anchors.horizontalCenter: parent.horizontalCenter
-                    y: 27
-                    spacing: 18
+                    y: 30
+                    spacing: 20
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -353,7 +350,7 @@ ApplicationWindow {
                         Heading {
                             Layout.fillWidth: true
                             text: window.page === 0 ? qsTr("This computer") : window.page === 1 ? qsTr("Devices") : qsTr("Tailscale")
-                            font.pixelSize: 27
+                            font.pixelSize: 30
                         }
                         Action {
                             visible: window.page === 0
@@ -387,7 +384,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 17
                         Group {
-                            color: "#1b2130"
+                            color: window.surface
                             implicitHeight: hostSummary.implicitHeight + 38
                             RowLayout {
                                 id: hostSummary
@@ -395,11 +392,10 @@ ApplicationWindow {
                                 width: parent.width - 38
                                 spacing: 14
                                 Rectangle {
-                                    Layout.preferredWidth: 44
-                                    Layout.preferredHeight: 44
-                                    radius: 9
-                                    color: window.raised
-                                    Glyph { anchors.centerIn: parent; name: "host"; tint: window.accent }
+                                    Layout.preferredWidth: 9
+                                    Layout.preferredHeight: 9
+                                    radius: width / 2
+                                    color: window.online ? window.ready : window.outline
                                 }
                                 ColumnLayout {
                                     Layout.fillWidth: true
@@ -408,13 +404,21 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         text: window.hostLabel
                                         font.pixelSize: 21
-                                        color: window.online ? window.ready : window.ink
                                     }
                                     Body {
                                         Layout.fillWidth: true
-                                        text: window.online && host.address.length
-                                            ? window.transportLabel + "  ·  " + host.address : window.transportLabel
+                                        text: window.transportLabel
                                     }
+                                }
+                                TextEdit {
+                                    visible: window.online && host.address.length > 0 && window.width >= 850
+                                    text: host.address
+                                    color: window.secondary
+                                    font.family: "monospace"
+                                    font.pixelSize: 13
+                                    readOnly: true
+                                    selectByMouse: true
+                                    Accessible.name: qsTr("Host address")
                                 }
                                 Action {
                                     text: window.online ? qsTr("Stop host") : qsTr("Start host")
@@ -428,8 +432,8 @@ ApplicationWindow {
                         GridLayout {
                             Layout.fillWidth: true
                             columns: width >= 720 ? 2 : 1
-                            columnSpacing: 14
-                            rowSpacing: 14
+                            columnSpacing: 20
+                            rowSpacing: 20
 
                             Group {
                                 Layout.preferredWidth: 1
@@ -440,7 +444,7 @@ ApplicationWindow {
                                     x: 17; y: 17
                                     width: parent.width - 34
                                     spacing: 8
-                                    Heading { text: qsTr("Host settings"); Layout.bottomMargin: 4 }
+                                    Heading { text: qsTr("Host settings"); Layout.bottomMargin: 7 }
                                     Section { text: qsTr("Connection") }
                                     Choice {
                                         Layout.fillWidth: true
@@ -480,7 +484,7 @@ ApplicationWindow {
                                     RowLayout {
                                         Layout.fillWidth: true
                                         Heading { text: qsTr("Pair a phone"); Layout.fillWidth: true }
-                                        Glyph { name: "qr" }
+                                        Glyph { name: "qr"; tint: window.accent }
                                     }
                                     Section { text: qsTr("Device permissions"); Layout.topMargin: 4 }
                                     GridLayout {
@@ -500,7 +504,8 @@ ApplicationWindow {
                                             : qsTr("Terminal commands run as your Linux user.")
                                     }
                                     Action {
-                                        Layout.topMargin: 4
+                                        Layout.topMargin: 6
+                                        Layout.alignment: Qt.AlignRight
                                         text: qsTr("Show pairing QR")
                                         primary: true
                                         enabled: window.online
@@ -530,17 +535,51 @@ ApplicationWindow {
                         }
                         Group {
                             implicitHeight: pairedDevices.implicitHeight + 34
-                            RowLayout {
+                            ColumnLayout {
                                 id: pairedDevices
                                 x: 17; y: 17
                                 width: parent.width - 34
-                                spacing: 12
-                                Glyph { name: "devices" }
-                                Heading { text: qsTr("Paired devices"); Layout.fillWidth: true }
-                                Body { text: window.online ? String(host.paired) : qsTr("Host offline") }
-                                Action {
-                                    text: qsTr("Pair a phone")
-                                    onClicked: window.page = 0
+                                spacing: 9
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Heading { text: qsTr("Trusted devices"); Layout.fillWidth: true }
+                                    Action { text: qsTr("Pair a phone"); onClicked: window.page = 0 }
+                                }
+                                Body {
+                                    visible: !window.online || host.paired === 0 || host.inUse
+                                    Layout.fillWidth: true
+                                    text: !window.online ? qsTr("Start the host to manage pairing permissions.")
+                                        : host.paired === 0 ? qsTr("No phones paired yet.")
+                                        : qsTr("End the active session to remove a pairing.")
+                                }
+                                Repeater {
+                                    model: host.devices
+                                    delegate: ColumnLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        spacing: 9
+                                        Rule {}
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 11
+                                            Glyph { name: "devices"; tint: window.accent }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 2
+                                                Heading { text: qsTr("Device %1").arg(modelData.id.slice(0, 8)) }
+                                                Body { Layout.fillWidth: true; text: window.permissions(modelData) }
+                                            }
+                                            Action {
+                                                text: qsTr("Remove")
+                                                destructive: true
+                                                enabled: !host.inUse
+                                                onClicked: {
+                                                    revokeDialog.deviceId = modelData.id
+                                                    revokeDialog.open()
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -655,6 +694,35 @@ ApplicationWindow {
                             }
                             Action { text: qsTr("Cancel"); onClicked: host.cancelSignIn() }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    Sheet {
+        id: revokeDialog
+        property string deviceId
+        title: qsTr("Remove device %1?").arg(deviceId.slice(0, 8))
+        width: 390
+        contentItem: ColumnLayout {
+            spacing: 13
+            Body {
+                Layout.fillWidth: true
+                text: qsTr("This device will need a new pairing QR to connect.")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Action { text: qsTr("Cancel"); onClicked: revokeDialog.close() }
+                Action {
+                    text: qsTr("Remove pairing")
+                    primary: true
+                    destructive: true
+                    enabled: window.online && !host.inUse
+                    onClicked: {
+                        host.revoke(revokeDialog.deviceId)
+                        revokeDialog.close()
                     }
                 }
             }

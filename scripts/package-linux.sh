@@ -39,10 +39,20 @@ cmake -S clients/desktop -B "$work/build" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$work/build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
 cmake --install "$work/build" --prefix "$stage"
 install -m 755 -t "$stage/bin" "$binaries"/{zdesk-host,zdesk-client,zdesk-signaling} deployment/linux/zdesk-headless
-install -D -m 644 deployment/linux/com.zerobits.zdesk.desktop "$stage/share/applications/com.zerobits.zdesk.desktop"
-install -D -m 644 deployment/systemd/zdesk-host.service "$stage/share/systemd/user/zdesk-host.service"
+install -m 755 -t "$stage/lib/zdesk" "$work/build/dashboard/zdesk-dashboard" deployment/linux/zdesk-dashboard-host
+ln -s ../lib/zdesk/zdesk-dashboard "$stage/bin/zdesk-dashboard"
+ln -s ../../bin/zdesk-host "$stage/lib/zdesk/zdesk-host"
+ln -s ../../bin/zdesk-desktop "$stage/lib/zdesk/zdesk-desktop"
+if [[ "${ZDESK_PACKAGE_TSNET:-0}" == 1 ]]; then
+    integrations/tsnet/build.sh "$stage/lib/zdesk/libzdesk_tsnet.so"
+fi
+install -d "$stage/share/applications" "$stage/share/systemd/user"
+install -m 644 -t "$stage/share/applications" deployment/linux/{com.zerobits.zdesk,com.zerobits.zdesk.dashboard}.desktop
+install -m 644 -t "$stage/share/systemd/user" deployment/systemd/{zdesk-host,zdesk-dashboard-host}.service
 install -D -m 644 README.md "$stage/share/doc/zdesk/README.md"
 install -D -m 644 STATUS.md "$stage/share/doc/zdesk/STATUS.md"
+install -D -m 644 docs/benchmarks/linux-release-candidate.md \
+    "$stage/share/doc/zdesk/docs/benchmarks/linux-release-candidate.md"
 
 epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stage" -cf - . |

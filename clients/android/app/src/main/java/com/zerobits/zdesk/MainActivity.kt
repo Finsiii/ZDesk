@@ -868,7 +868,7 @@ class MainActivity : ComponentActivity() {
                         SessionIconButton(SessionGlyph.Keyboard, keyboardLabel) { keyboard = !keyboard }
                     }
                     if (!landscape) {
-                        SessionIconButton(SessionGlyph.Fullscreen, fullscreenLabel, toggleFullscreen)
+                        SessionIconButton(SessionGlyph.Fullscreen, fullscreenLabel, onClick = toggleFullscreen)
                     }
                     optionsMenu(false)
                 }

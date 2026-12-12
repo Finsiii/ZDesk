@@ -7,7 +7,9 @@ import android.graphics.Typeface
 import android.text.InputType
 import android.util.TypedValue
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -29,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
@@ -55,52 +59,48 @@ internal fun WorkspaceTerminal(
     shell: String,
     view: String,
     screen: String?,
+    historyRows: Int,
     typing: Boolean,
     open: (String) -> Unit,
     close: () -> Unit,
     resize: (IntSize) -> Unit,
+    scroll: (Int) -> Unit,
+    live: () -> Unit,
     type: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var selected by remember(defaultShell) { mutableStateOf("default") }
     var pickShell by remember { mutableStateOf(false) }
     var control by remember(active) { mutableStateOf(false) }
+    var alt by remember(active) { mutableStateOf(false) }
     var extraKeys by remember(active) { mutableStateOf(false) }
     var terminal by remember { mutableStateOf<TerminalViewport?>(null) }
+    val compactHeight = LocalConfiguration.current.screenHeightDp <= 480
     val frame = remember(screen) { screen?.let(TerminalFrame::read) }
     fun input(value: String) {
         val char = value.firstOrNull()
+        var result = value
         if (control && char != null) {
             control = false
             val upper = char.uppercaseChar()
             if (upper in '@'..'_') {
-                type((upper.code and 31).toChar().toString() + value.drop(1))
-                return
+                result = (upper.code and 31).toChar().toString() + value.drop(1)
             }
         }
-        type(value)
+        if (alt && char != null) {
+            alt = false
+            result = "\u001b" + result
+        }
+        type(result)
     }
 
     Column(modifier.background(TerminalColors.background)) {
-        if (!typing || !active) Row(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 8.dp),
+        if (!active) Row(
+            Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                .background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (active) {
-                Box {
-                    TextButton(onClick = { pickShell = true }) {
-                        Text(shellLabel(shell.ifBlank { defaultShell }))
-                    }
-                    DropdownMenu(expanded = pickShell, onDismissRequest = { pickShell = false }) {
-                        DropdownMenuItem(text = { Text("Close terminal") }, onClick = {
-                            pickShell = false
-                            close()
-                        })
-                    }
-                }
-                SessionIconButton(SessionGlyph.Keyboard, "Show keyboard") { terminal?.openKeyboard() }
-            } else {
                 Box {
                     TextButton(onClick = { pickShell = true }, enabled = profiles.isNotEmpty()) {
                         Text(when {
@@ -121,13 +121,12 @@ internal fun WorkspaceTerminal(
                     }
                 }
                 Button(onClick = { open(selected) }) { Text("Open terminal") }
-            }
         }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
-                factory = { TerminalViewport(it, resize).also { viewport -> terminal = viewport } },
+                factory = { TerminalViewport(it, resize, scroll).also { viewport -> terminal = viewport } },
                 onRelease = { it.closeKeyboard() },
                 update = { it.update(active, view, frame, ::input) },
             )
@@ -144,6 +143,31 @@ internal fun WorkspaceTerminal(
         if (active) {
             val arrows = if (frame?.applicationCursor == true) "\u001bO" else "\u001b["
             Column(Modifier.fillMaxWidth().background(TerminalColors.keys)) {
+                HorizontalDivider(color = TerminalColors.edge)
+                if (!typing) Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        shellLabel(shell.ifBlank { defaultShell }),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(TERMINAL_MUTED),
+                    )
+                    if (historyRows > 0) TerminalKey("Live") { live() }
+                    SessionIconButton(SessionGlyph.Keyboard, "Show keyboard", Color(TERMINAL_FOREGROUND)) {
+                        terminal?.openKeyboard()
+                    }
+                    Box {
+                        SessionIconButton(SessionGlyph.More, "Terminal options", Color(TERMINAL_FOREGROUND)) { pickShell = true }
+                        DropdownMenu(expanded = pickShell, onDismissRequest = { pickShell = false }) {
+                            DropdownMenuItem(text = { Text("Close terminal") }, onClick = {
+                                pickShell = false
+                                close()
+                            })
+                        }
+                    }
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TerminalKey("Esc", Modifier.weight(1f)) { input("\u001b") }
                     TerminalKey("Ctrl", Modifier.weight(1f), selected = control) { control = !control }
@@ -151,12 +175,21 @@ internal fun WorkspaceTerminal(
                     for ((label, sequence) in terminalArrows) {
                         TerminalKey(label, Modifier.weight(1f)) { input(arrows + sequence) }
                     }
-                    if (!typing) {
-                        TerminalKey("Keys", Modifier.weight(1.2f), selected = extraKeys) { extraKeys = !extraKeys }
+                    TerminalKey("Keys", Modifier.weight(1.2f), selected = extraKeys && !typing) {
+                        if (typing) terminal?.closeKeyboard()
+                        extraKeys = if (typing) true else !extraKeys
                     }
                 }
                 if (extraKeys && !typing) {
-                    Column(Modifier.heightIn(max = 224.dp).verticalScroll(rememberScrollState())) {
+                    Column(Modifier.heightIn(max = if (compactHeight) 88.dp else 192.dp)
+                        .verticalScroll(rememberScrollState())) {
+                        HorizontalDivider(color = TerminalColors.edge)
+                        Row(Modifier.fillMaxWidth()) {
+                            TerminalKey("Alt", Modifier.weight(1f), selected = alt) { alt = !alt }
+                            TerminalKey("Older", Modifier.weight(1f)) { scroll(10) }
+                            TerminalKey("Newer", Modifier.weight(1f)) { scroll(-10) }
+                            TerminalKey("Enter", Modifier.weight(1f)) { input("\r") }
+                        }
                         for (row in terminalExtraKeys) {
                             Row(Modifier.fillMaxWidth()) {
                                 for ((label, sequence) in row) {
@@ -182,7 +215,7 @@ private fun TerminalKey(label: String, modifier: Modifier = Modifier, selected: 
     ) {
         Text(
             label,
-            color = if (selected == true) MaterialTheme.colorScheme.primary else Color(TERMINAL_FOREGROUND),
+            color = if (selected == true) TerminalColors.selection else Color(TERMINAL_FOREGROUND),
             maxLines = 1,
         )
     }
@@ -215,6 +248,8 @@ private const val TERMINAL_CURSOR = 0xff89b9ff.toInt()
 internal object TerminalColors {
     val background = Color(TERMINAL_BACKGROUND)
     val keys = Color(0xff20242f)
+    val edge = Color(0xff333a4a)
+    val selection = Color(0xffa8b8ff)
 }
 
 private data class TerminalRun(
@@ -251,7 +286,9 @@ private data class TerminalFrame(
     }
 }
 
-private class TerminalViewport(context: Context, private val resize: (IntSize) -> Unit) : View(context) {
+private class TerminalViewport(
+    context: Context, private val resize: (IntSize) -> Unit, private val scroll: (Int) -> Unit,
+) : View(context) {
     private val keyboard = context.getSystemService(InputMethodManager::class.java)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
@@ -261,6 +298,9 @@ private class TerminalViewport(context: Context, private val resize: (IntSize) -
     private val cellWidth = paint.measureText("M")
     private val rowHeight = paint.fontSpacing * 1.12f
     private val baseline = -paint.ascent() + (rowHeight - paint.fontSpacing) / 2
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var touchY = 0f
+    private var dragging = false
     private var frame: TerminalFrame? = null
     private var view = ""
     private var active = false
@@ -294,6 +334,35 @@ private class TerminalViewport(context: Context, private val resize: (IntSize) -
         composing = ""
         keyboard.hideSoftInputFromWindow(windowToken, 0)
         clearFocus()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!active) return super.onTouchEvent(event)
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchY = event.y
+                dragging = false
+                true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val delta = event.y - touchY
+                if (dragging || kotlin.math.abs(delta) >= touchSlop) {
+                    dragging = true
+                    val rows = (delta / rowHeight).toInt()
+                    if (rows != 0) {
+                        scroll(rows)
+                        touchY += rows * rowHeight
+                    }
+                }
+                true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!dragging) performClick()
+                true
+            }
+            MotionEvent.ACTION_CANCEL -> true
+            else -> super.onTouchEvent(event)
+        }
     }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {

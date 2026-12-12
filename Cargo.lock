@@ -3939,7 +3939,6 @@ dependencies = [
  "base64",
  "bytes",
  "libc",
- "rcgen 0.14.12",
  "ring",
  "rustls",
  "serde",
@@ -3951,6 +3950,7 @@ dependencies = [
  "webrtc",
  "webrtc-util",
  "zdesk-protocol",
+ "zdesk-security",
 ]
 
 [[package]]
@@ -3992,6 +3992,20 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "zdesk-security"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "libc",
+ "rcgen 0.14.12",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

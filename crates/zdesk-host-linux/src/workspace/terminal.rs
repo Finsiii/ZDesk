@@ -30,6 +30,7 @@ const MAX_ROWS: u64 = 80;
 const MAX_COLS: u64 = 180;
 const MAX_STYLED_RUNS: usize = 320;
 const MAX_STYLED_RESPONSE: usize = 15 * 1024;
+const SCROLLBACK_ROWS: usize = 400;
 const SHELLS: [&str; 4] = ["fish", "zsh", "bash", "sh"];
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
@@ -71,7 +72,16 @@ impl Terminal {
         };
         pty.update(op == "terminal_send")?;
         let active = pty.active()?;
-        let snapshot = pty.snapshot(active);
+        let scrollback = request["scrollback"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(SCROLLBACK_ROWS as u64) as usize;
+        let revision = request["revision"].as_u64();
+        let snapshot = if active && op == "terminal_poll" && revision == Some(pty.revision) {
+            json!({"active": true, "unchanged": true})
+        } else {
+            pty.snapshot(active, scrollback)
+        };
         if !active {
             drop(self.0.take());
         }
@@ -191,6 +201,7 @@ struct Pty {
     master: File,
     child: Child,
     parser: vt100::Parser,
+    revision: u64,
     input: Vec<u8>,
     shell: &'static str,
 }
@@ -247,7 +258,8 @@ impl Pty {
         Ok(Self {
             master: master.into(),
             child,
-            parser: vt100::Parser::new(size.rows, size.cols, 0),
+            parser: vt100::Parser::new(size.rows, size.cols, SCROLLBACK_ROWS),
+            revision: 0,
             input: Vec::new(),
             shell,
         })
@@ -256,6 +268,7 @@ impl Pty {
     fn resize(&mut self, size: Dimensions) -> Result<()> {
         tcsetwinsize(&self.master, size.winsize())?;
         self.parser.set_size(size.rows, size.cols);
+        self.revision += 1;
         Ok(())
     }
 
@@ -298,6 +311,7 @@ impl Pty {
                 Ok(0) => return Ok(()),
                 Ok(count) => {
                     self.parser.process(&buffer[..count]);
+                    self.revision += 1;
                     bytes_read += count;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -330,8 +344,10 @@ impl Pty {
         }
     }
 
-    fn snapshot(&self, active: bool) -> Value {
-        let view = self.parser.screen().contents();
+    fn snapshot(&mut self, active: bool, scrollback: usize) -> Value {
+        self.parser.screen_mut().set_scrollback(scrollback);
+        let screen = self.parser.screen();
+        let view = screen.contents();
         let truncated = view.len() > MAX_VIEW_BYTES;
         let view = if truncated {
             let tail = &view[view.ceil_char_boundary(view.len() - MAX_VIEW_BYTES)..];
@@ -340,9 +356,11 @@ impl Pty {
         } else {
             &view
         };
-        let mut reply =
-            json!({"view":view, "active":active, "truncated":truncated, "shell": self.shell});
-        if let Some(screen) = styled_screen(self.parser.screen()) {
+        let mut reply = json!({
+            "view": view, "active": active, "truncated": truncated,
+            "shell": self.shell, "scrollback": screen.scrollback(), "revision": self.revision,
+        });
+        if let Some(screen) = styled_screen(screen) {
             reply["screen"] = json!(screen);
             if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() > MAX_STYLED_RESPONSE)
                 && let Some(fields) = reply.as_object_mut()
@@ -350,6 +368,7 @@ impl Pty {
                 fields.remove("screen");
             }
         }
+        self.parser.screen_mut().set_scrollback(0);
         reply
     }
 }
@@ -420,7 +439,8 @@ fn styled_screen(screen: &vt100::Screen) -> Option<StyledScreen> {
     Some(StyledScreen {
         rows,
         cols,
-        cursor: (!screen.hide_cursor()).then(|| screen.cursor_position()),
+        cursor: (screen.scrollback() == 0 && !screen.hide_cursor())
+            .then(|| screen.cursor_position()),
         application_cursor: screen.application_cursor(),
         lines,
     })

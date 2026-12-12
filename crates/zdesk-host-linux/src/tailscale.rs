@@ -75,7 +75,7 @@ pub(super) async fn serve(
                         _ = stopped.changed() => return,
                         result = signaling.accept(socket, allow_pairing) => result,
                     };
-                    let (mut tls, grant) = match accepted {
+                    let (mut tls, _) = match accepted {
                         Ok(Some(value)) => value,
                         Ok(None) => {
                             tracing::info!("a new ZDesk device was paired over Tailscale");
@@ -93,6 +93,10 @@ pub(super) async fn serve(
                     drop(handshake);
                     let Ok(_lease) = admitted else {
                         tracing::debug!("authorized Tailscale connection timed out waiting for the active session");
+                        return;
+                    };
+                    let Ok(grant) = signaling.signaling().and_then(|current| current.session_grant(&tls)) else {
+                        tracing::debug!("paired permissions changed before Tailscale session admission");
                         return;
                     };
                     let result = async {

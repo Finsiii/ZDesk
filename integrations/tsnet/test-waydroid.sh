@@ -251,6 +251,35 @@ if [[ "$pair_qr" == 1 ]]; then
         if grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"; then break; fi
     done
     grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"
+    if [[ "${ZDESK_TEST_TERMINAL_HISTORY:-0}" == 1 ]]; then
+        "${adb[@]}" shell 'input text "seq%s-f%sZDESK-HISTORY-%03.0f%s1%s100"'
+        "${adb[@]}" shell input keyevent KEYCODE_ENTER
+        for _ in {1..10}; do
+            read_ui
+            if grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"
+        "${adb[@]}" shell input keyevent KEYCODE_BACK
+        tap_ui text Keys
+        tap_ui text Older
+        read_ui
+        grep -Fq 'text="Live"' "$fixture/view.xml"
+        if grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"; then
+            printf 'Terminal still displays the latest line after scrolling back\n' >&2
+            exit 1
+        fi
+        if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+            "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-terminal-history.png"
+        fi
+        tap_ui text Live
+        for _ in {1..10}; do
+            read_ui
+            if grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"
+        printf 'Waydroid terminal displayed history and returned to live output\n'
+        tap_ui content-desc 'Show keyboard'
+    fi
     if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
         sleep "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
         "${adb[@]}" shell 'input text "echo%sZDESK-IDLE-\$((80+2))"'
