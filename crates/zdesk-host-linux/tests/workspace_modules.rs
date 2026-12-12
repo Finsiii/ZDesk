@@ -259,7 +259,7 @@ fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
     terminal.handle("terminal_open", &json!({"rows":24,"cols":80,"shell":"sh"}))?;
     terminal.handle(
         "terminal_send",
-        &json!({"text":"sleep 20 & printf 'pid=%s\\n' \"$!\"\n"}),
+        &json!({"text":"sleep 20 & printf '\\nZDESK_BG_%s_END\\n' \"$!\"\n"}),
     )?;
     let deadline = Instant::now() + Duration::from_secs(4);
     let pid = loop {
@@ -268,7 +268,11 @@ fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
             .as_str()
             .unwrap_or_default()
             .lines()
-            .find_map(|line| line.strip_prefix("pid=")?.parse().ok())
+            .find_map(|line| {
+                let (_, value) = line.split_once("ZDESK_BG_")?;
+                let (pid, _) = value.split_once("_END")?;
+                pid.parse().ok()
+            })
         {
             break pid;
         }
