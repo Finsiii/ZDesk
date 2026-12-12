@@ -74,10 +74,21 @@ scripts/build-android.sh
 adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Use **Share my certificate** to send the Android public certificate to the
-host owner. In **Devices → Add device**, enter the host address and paste its
-verified public certificate. Choose **Open desktop** or **Open workspace**.
-Once authentication succeeds, the device appears on the Devices screen.
+Use **Share my certificate** once to send the Android public certificate to the
+host owner. The host must authorize that certificate for the requested access.
+
+Add `--show-lan-link` to the Linux host’s `serve` command to print a LAN link
+when it starts. For a host already running, export the same link with its actual
+listening address and identity file.
+
+```sh
+zdesk-host lan-link --address 192.168.1.10:47950 --identity host.identity
+```
+
+Open the link from the host owner in Android, or copy it and choose
+**Devices → Add device → Paste connection link**. Check the address and tap
+**Connect**. Once authentication succeeds, the device appears on the Devices
+screen. You can also enter the address and certificate manually from Add device.
 **Forget device** removes that local entry. To revoke the phone’s access,
 remove its certificate from the host allowlist.
 
@@ -85,19 +96,20 @@ The Android platform decoder is MediaCodec with Surface output. The debug APK's
 Waydroid compatibility path uses OpenH264 with an Android native window.
 Waydroid software decoding is separate from physical hardware verification.
 
-For a local Waydroid demo, install the debug APK and run the launcher with the
-ADB serial and host-side Waydroid bridge address. It verifies the app's
+For a local Waydroid demo, install the debug APK and run the launcher. It finds
+a single connected Waydroid ADB device and its Linux bridge automatically. It verifies the app's
 certificate, starts a Wayland host scoped to the bridge, and connects the app
 at 1920×1080, 30 FPS, with an 8 Mbps encoder target.
 
 ```sh
-scripts/run-waydroid-desktop.sh WAYDROID_ADB_SERIAL HOST_BRIDGE_IP
+scripts/run-waydroid-desktop.sh
 ```
 
 Select a monitor in the system dialog. In ZDesk choose **Options → Full
 screen** to hide the controls and system bars, then use Android Back to
-return. Pass `controller` as the third argument on a desktop whose portal
-offers keyboard and pointer control. On systems with locally staged GStreamer
+return. Pass `controller` to request keyboard and pointer control on a compatible
+desktop. If auto-detection fails, pass `ADB_SERIAL HOST_BRIDGE_IP` before the
+optional access mode. On systems with locally staged GStreamer
 plugins, set `ZDESK_TEST_SYSROOT` to that runtime directory.
 
 Hyprland 0.56.2 can opt into the ZDesk input plugin when its portal offers

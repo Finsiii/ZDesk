@@ -7,6 +7,7 @@ internal object NativeCore {
     init { System.loadLibrary("zdesk_client") }
 
     @JvmStatic external fun publicIdentity(path: String): String
+    @JvmStatic external fun readLanLink(value: String): String?
     @JvmStatic external fun openSelected(identity: String, address: String, pinned: String, selection: Int, workspace: Boolean): Long
     @JvmStatic external fun workspaceRequest(handle: Long, request: String): Boolean
     @JvmStatic external fun workspaceReply(handle: Long): String?

@@ -38,6 +38,10 @@ PY
 
 mode="${ZDESK_WAYDROID_MODE:-lan}"
 case "$mode" in lan|direct|relay) ;; *) printf 'Invalid Waydroid mode\n' >&2; exit 2 ;; esac
+if [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 && "$mode" != lan ]]; then
+    printf 'Connection links require LAN mode\n' >&2
+    exit 2
+fi
 source scripts/lib/isolated-x11.sh
 if [[ "$mode" != lan ]]; then source scripts/lib/internet-waydroid.sh; fi
 fixture_start
@@ -76,8 +80,27 @@ if [[ "${ZDESK_WAYDROID_RECONNECT:-0}" == 1 && "$mode" == lan ]]; then
     printf 'Reconnect testing requires direct or relay mode\n' >&2
     exit 2
 fi
+if [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 ]]; then
+    link="$(target/debug/zdesk-host lan-link --address "$fixture_address" --identity "$fixture/host.key")"
+    "${adb[@]}" shell am start -S -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE \
+        -d zdesk://lan/v1/bad -p "$package" >/dev/null
+    read_ui
+    grep -q 'text="Invalid connection link"' "$fixture/view.xml"
+fi
 for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
-    "${adb[@]}" shell "am start -S -W -n '$activity' -a '$package.DEBUG_CONNECT' --es address '$fixture_address' --es hostCertificate '$profile'"
+    if [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 ]]; then
+        previous_sessions="$(grep -c 'WebRTC session established' "$fixture/host.log" || true)"
+        "${adb[@]}" shell am start -S -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE \
+            -d "$link" -p "$package"
+        read_ui
+        grep -q 'text="Connect over LAN"' "$fixture/view.xml"
+        grep -Fq "$fixture_address" "$fixture/view.xml"
+        [[ "$(grep -c 'WebRTC session established' "$fixture/host.log" || true)" == "$previous_sessions" ]]
+        tap_ui text Connect
+        printf 'Waydroid opened a verified host link and waited for confirmation\n'
+    else
+        "${adb[@]}" shell "am start -S -W -n '$activity' -a '$package.DEBUG_CONNECT' --es address '$fixture_address' --es hostCertificate '$profile'"
+    fi
     pid="$("${adb[@]}" shell pidof "$package" | tr -d '\r')"
     for _ in {1..100}; do
         "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"

@@ -2,9 +2,27 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-serial="${1:?Usage: scripts/run-waydroid-desktop.sh ADB_SERIAL BRIDGE_IP [viewer|controller]}"
-bridge="${2:?Provide the host address on waydroid0}"
-access="${3:-viewer}"
+if (( $# == 0 )) || { (( $# == 1 )) && [[ "$1" == viewer || "$1" == controller ]]; }; then
+    access="${1:-viewer}"
+    mapfile -t bridges < <(ip -o -4 addr show dev waydroid0 | awk '{split($4,a,"/"); print a[1]}')
+    serials=()
+    while read -r candidate status _; do
+        if [[ "$status" == device && "$candidate" =~ ^[0-9.]+:[0-9]+$ ]] &&
+            ip -o -4 route get "${candidate%:*}" 2>/dev/null | grep -Eq ' dev waydroid0( |$)'; then
+            serials+=("$candidate")
+        fi
+    done < <(adb devices)
+    if (( ${#bridges[@]} != 1 || ${#serials[@]} != 1 )); then
+        printf 'Expected one connected Waydroid ADB device and one bridge IPv4 address. Pass ADB_SERIAL BRIDGE_IP explicitly.\n' >&2
+        exit 2
+    fi
+    serial="${serials[0]}"
+    bridge="${bridges[0]}"
+else
+    serial="${1:?Usage: scripts/run-waydroid-desktop.sh [ADB_SERIAL BRIDGE_IP] [viewer|controller]}"
+    bridge="${2:?Provide the host address on waydroid0}"
+    access="${3:-viewer}"
+fi
 case "$access" in
     viewer|controller) ;;
     *) printf 'Access must be viewer or controller.\n' >&2; exit 2 ;;
@@ -24,8 +42,9 @@ if [[ -n "${ZDESK_TEST_SYSROOT:-}" ]]; then
 fi
 input_backend=()
 if [[ "$access" == controller ]]; then
-    if [[ "${ZDESK_HYPRLAND_INPUT:-0}" == 1 ]]; then
-        socket="${XDG_RUNTIME_DIR:?}/hypr/${HYPRLAND_INSTANCE_SIGNATURE:?}/zdesk-input.sock"
+    socket="${XDG_RUNTIME_DIR:-}/hypr/${HYPRLAND_INSTANCE_SIGNATURE:-}/zdesk-input.sock"
+    if [[ "${ZDESK_HYPRLAND_INPUT:-}" == 1 ||
+        ( -z "${ZDESK_HYPRLAND_INPUT:-}" && -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -S "$socket" ) ]]; then
         if [[ ! -S "$socket" ]]; then
             printf 'Load the ZDesk Hyprland plugin in this session first.\n' >&2
             exit 1

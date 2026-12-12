@@ -129,6 +129,8 @@ private data class ConnectionAttempt(
     val page: WorkspacePage?,
 )
 
+private data class LanLinkPrompt(val device: HostDevice?)
+
 class MainActivity : ComponentActivity() {
     private var handle by mutableLongStateOf(0)
     private var workspaceMode by mutableStateOf(false)
@@ -155,6 +157,7 @@ class MainActivity : ComponentActivity() {
     private var attemptedDevice by mutableStateOf<HostDevice?>(null)
     private var attempt by mutableStateOf<ConnectionAttempt?>(null)
     private var showFailure by mutableStateOf(false)
+    private var lanLinkPrompt by mutableStateOf<LanLinkPrompt?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -270,11 +273,7 @@ class MainActivity : ComponentActivity() {
                         DevicesScreen(
                             devices, deviceStore.previousForm(), attemptedDevice, notice,
                             lastReport.takeIf { it.isNotEmpty() }?.let { report -> { diagnosticReport = report } },
-                            connect = { device, page, path ->
-                                attemptedDevice = device
-                                pendingDevice = device
-                                connect(device.address, device.certificate, page != null, path, page)
-                            },
+                            connect = ::openDevice,
                             share = ::shareIdentity,
                             forget = { devices = deviceStore.forget(it) },
                             appearance = appearance,
@@ -282,12 +281,20 @@ class MainActivity : ComponentActivity() {
                                 appearance = selected
                                 getPreferences(MODE_PRIVATE).edit().putString("appearance", selected.name).apply()
                             },
+                            openLanLink = ::previewLanLink,
                         )
                     }
                     diagnosticReport?.let { ConnectionDoctor(it) }
+                    lanLinkPrompt?.let { prompt ->
+                        LanLinkConfirmation(prompt.device, { lanLinkPrompt = null }) {
+                            lanLinkPrompt = null
+                            prompt.device?.let { openDevice(it, null, ConnectionPath.Lan) }
+                        }
+                    }
                 }
             }
         }
+        handleLanLinkIntent(intent)
         if (BuildConfig.DEBUG && (intent.action == DEBUG_CONNECT || intent.action == DEBUG_WORKSPACE)) {
             val address = intent.getStringExtra("address")
             val certificate = intent.getStringExtra("hostCertificate")
@@ -309,6 +316,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleLanLinkIntent(intent)
         if (BuildConfig.DEBUG && intent.action == DEBUG_ORIENTATION) {
             requestedOrientation = if (intent.getBooleanExtra("landscape", false)) {
                 ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -349,6 +357,20 @@ class MainActivity : ComponentActivity() {
 
     private val deviceName: String
         get() = attemptedDevice?.name?.takeIf(String::isNotBlank) ?: "Linux host"
+
+    private fun handleLanLinkIntent(intent: Intent) {
+        if (intent.action == Intent.ACTION_VIEW) intent.dataString?.let(::previewLanLink)
+    }
+
+    private fun previewLanLink(value: String) {
+        if (handle == 0L) lanLinkPrompt = LanLinkPrompt(readLanLink(value))
+    }
+
+    private fun openDevice(device: HostDevice, page: WorkspacePage?, path: ConnectionPath) {
+        attemptedDevice = device
+        pendingDevice = device
+        connect(device.address, device.certificate, page != null, path, page)
+    }
 
     private fun connect(
         address: String, certificate: String, workspace: Boolean,

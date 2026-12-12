@@ -121,6 +121,7 @@ internal fun DevicesScreen(
     forget: (HostDevice) -> Unit,
     appearance: AppAppearance,
     setAppearance: (AppAppearance) -> Unit,
+    openLanLink: (String) -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(DevicesPage.Devices) }
     var selectedIndex by rememberSaveable { mutableStateOf(-1) }
@@ -128,6 +129,7 @@ internal fun DevicesScreen(
     var name by rememberSaveable { mutableStateOf(draft.name) }
     var address by rememberSaveable { mutableStateOf(draft.address) }
     var certificate by rememberSaveable { mutableStateOf(draft.certificate) }
+    var manualPair by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     val primaryPages = listOf(DevicesPage.Devices, DevicesPage.Activity, DevicesPage.Settings)
@@ -137,6 +139,7 @@ internal fun DevicesScreen(
         name = device.name
         address = device.address
         certificate = device.certificate
+        manualPair = device.address.isNotBlank() || device.certificate.isNotBlank()
         page = DevicesPage.Pair
     }
 
@@ -295,9 +298,14 @@ internal fun DevicesScreen(
                             TextButton(onClick = { forgetIndex = selectedIndex }) { Text("Forget device") }
                         }
                         DevicesPage.Pair -> {
-                            PairFields(name, { name = it }, address, { address = it }, certificate, { certificate = it })
-                            val device = HostDevice(name.trim(), address.trim(), certificate.trim())
-                            ConnectionActions(device, form = true, connect = { workspace, path -> connect(device, workspace, path) })
+                            if (manualPair) {
+                                PairFields(name, { name = it }, address, { address = it }, certificate, { certificate = it })
+                                val device = HostDevice(name.trim(), address.trim(), certificate.trim())
+                                ConnectionActions(device, form = true, connect = { workspace, path -> connect(device, workspace, path) })
+                                TextButton(onClick = { manualPair = false }) { Text("Use a connection link") }
+                            } else {
+                                LinkPairing(openLanLink, { manualPair = true }, share)
+                            }
                         }
                     }
                 }

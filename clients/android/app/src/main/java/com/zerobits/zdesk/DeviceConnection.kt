@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +34,47 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
+
+internal fun readLanLink(value: String): HostDevice? {
+    if (value.length > 12 * 1024) return null
+    val parsed = NativeCore.readLanLink(value) ?: return null
+    val json = JSONObject(parsed)
+    return HostDevice("", json.getString("address"), json.getString("certificate"))
+}
+
+@Composable
+internal fun LinkPairing(open: (String) -> Unit, manual: () -> Unit, share: () -> Unit) {
+    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
+    Text("Copy the ZDesk connection link from your Linux host.")
+    Button(
+        onClick = {
+            val clip = clipboard.primaryClip
+            val value = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
+            open(value)
+        },
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) { Text("Paste connection link") }
+    TextButton(onClick = share) { Text("Share my certificate") }
+    TextButton(onClick = manual) { Text("Enter address and certificate manually") }
+}
+
+@Composable
+internal fun LanLinkConfirmation(device: HostDevice?, dismiss: () -> Unit, connect: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(if (device == null) "Invalid connection link" else "Connect over LAN") },
+        text = {
+            Text(if (device == null) "Copy the full ZDesk connection link from the Linux host."
+                else "Connect to ${device.address}? Use a link you received from the host owner.")
+        },
+        confirmButton = {
+            if (device == null) TextButton(onClick = dismiss) { Text("OK") }
+            else Button(onClick = connect) { Text("Connect") }
+        },
+        dismissButton = if (device != null) ({ TextButton(onClick = dismiss) { Text("Cancel") } }) else null,
+    )
+}
 
 @Composable
 internal fun PairFields(
@@ -114,6 +156,7 @@ internal fun ConnectionActions(device: HostDevice, form: Boolean, connect: (Work
                 if (path == ConnectionPath.Rendezvous && !imported) continue
                 DropdownMenuItem(
                     text = { Text(path.label) },
+                    enabled = path.available,
                     onClick = { selection = path; menuOpen = false },
                     trailingIcon = if (!path.available) ({ Text("Unavailable") }) else null,
                 )

@@ -5,12 +5,26 @@ use jni::{
     objects::{JByteBuffer, JClass, JString},
     sys::{jboolean, jint, jlong, jstring},
 };
-use zdesk_core::identity::Identity;
+use zdesk_core::{identity::Identity, lan_link::LanLink};
 
 use crate::{connection::Selection, session, workspace};
 
 fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> jni::errors::Result<String> {
     Ok(env.get_string(value)?.into())
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_readLanLink(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    input: JString<'_>,
+) -> jstring {
+    let result = (|| -> anyhow::Result<jstring> {
+        let input = java_string(&mut env, &input)?;
+        let link = LanLink::parse(input.trim())?;
+        Ok(env.new_string(serde_json::to_string(&link)?)?.into_raw())
+    })();
+    result.unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]

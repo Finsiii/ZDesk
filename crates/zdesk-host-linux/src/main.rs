@@ -27,6 +27,7 @@ use tokio::{
 use tracing_subscriber::EnvFilter;
 use zdesk_core::{
     identity::{Identity, decode_certificate},
+    lan_link::LanLink,
     protocol::{HostStats, VideoFormat},
     rtc::{HostSession, Internet, WorkspaceSession, private_address},
     signaling::{SessionGrant, SignalingServer, Trust},
@@ -44,6 +45,13 @@ enum Command {
     Identity {
         file: PathBuf,
     },
+    /// Export a connection link for an existing LAN listener.
+    LanLink {
+        #[arg(long)]
+        address: SocketAddr,
+        #[arg(long)]
+        identity: PathBuf,
+    },
     Probe {
         #[arg(long)]
         x11_display: Option<String>,
@@ -60,6 +68,9 @@ enum Command {
 struct Serve {
     #[arg(long, required_unless_present = "rendezvous")]
     bind: Option<SocketAddr>,
+    /// Print a connection link once the LAN listener is ready.
+    #[arg(long, requires = "bind")]
+    show_lan_link: bool,
     #[arg(long, requires = "internet_profile")]
     rendezvous: Option<SocketAddr>,
     #[arg(long, requires = "rendezvous")]
@@ -109,6 +120,12 @@ async fn main() -> Result<()> {
         .init();
     match cli.command {
         Command::Identity { file } => println!("{}", Identity::load_or_generate(&file)?.public()),
+        Command::LanLink { address, identity } => {
+            println!(
+                "{}",
+                LanLink::new(address, Identity::load(&identity)?.public())?.encode()?
+            );
+        }
         Command::AuthorizeMonitor { token_file } => {
             ensure!(
                 !rustix::process::geteuid().is_root(),
@@ -144,6 +161,7 @@ async fn main() -> Result<()> {
         Command::Serve(args) => {
             let Serve {
                 bind,
+                show_lan_link,
                 rendezvous,
                 internet_profile,
                 identity,
@@ -215,6 +233,7 @@ async fn main() -> Result<()> {
                 }
             }
             let identity = Identity::load(&identity)?;
+            let link_certificate = show_lan_link.then(|| identity.public());
             let mut peers = Vec::new();
             for (files, control) in [(viewers, false), (controllers, true)] {
                 for file in files {
@@ -260,6 +279,7 @@ async fn main() -> Result<()> {
                 .transpose()?;
             serve(
                 bind,
+                link_certificate,
                 internet,
                 server,
                 Sessions {
@@ -342,13 +362,18 @@ struct Sessions {
 
 async fn serve(
     bind: Option<SocketAddr>,
+    link_certificate: Option<String>,
     internet: Option<internet::Registration>,
     server: Arc<SignalingServer>,
     sessions: Sessions,
 ) -> Result<()> {
     let listener = if let Some(bind) = bind {
         let listener = TcpListener::bind(bind).await?;
-        tracing::info!(address = %listener.local_addr()?, "ZDesk LAN listener ready");
+        let address = listener.local_addr()?;
+        if let Some(certificate) = link_certificate {
+            println!("{}", LanLink::new(address, certificate)?.encode()?);
+        }
+        tracing::info!(%address, "ZDesk LAN listener ready");
         Some(listener)
     } else {
         None
