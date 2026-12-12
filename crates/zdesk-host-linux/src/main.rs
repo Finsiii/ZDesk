@@ -25,8 +25,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use pairing::{Access, Authentication, Invite, WorkspaceCapability};
 use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -497,6 +498,19 @@ struct Sessions {
     media: media::Settings,
 }
 
+const SESSION_HANDOVER_WAIT: Duration = Duration::from_secs(8);
+
+async fn admit_session(
+    session: Arc<Semaphore>,
+    signaling: &mut (impl AsyncWrite + Unpin),
+) -> Result<OwnedSemaphorePermit> {
+    if let Ok(Ok(permit)) = timeout(SESSION_HANDOVER_WAIT, session.acquire_owned()).await {
+        return Ok(permit);
+    }
+    let _ = timeout(Duration::from_millis(300), signaling.shutdown()).await;
+    anyhow::bail!("another ZDesk session is active");
+}
+
 async fn serve(
     bind: Option<SocketAddr>,
     link_certificate: Option<String>,
@@ -651,8 +665,7 @@ async fn serve(
                         result = server.accept(socket, lan_pairing) => result,
                         _ = stopped.changed() => return Ok(()),
                     };
-                    drop(handshake);
-                    let (tls, grant) = match authenticated {
+                    let (mut tls, grant) = match authenticated {
                         Ok(Some(value)) => value,
                         Ok(None) => {
                             tracing::info!("a new ZDesk device was paired");
@@ -663,8 +676,13 @@ async fn serve(
                             return Ok(());
                         }
                     };
-                    let Ok(_lease) = session.try_acquire_owned() else {
-                        tracing::debug!("authorized connection arrived during an active session");
+                    let admitted = tokio::select! {
+                        _ = stopped.changed() => return Ok(()),
+                        result = admit_session(session, &mut tls) => result,
+                    };
+                    drop(handshake);
+                    let Ok(_lease) = admitted else {
+                        tracing::debug!("authorized connection timed out waiting for the active session");
                         return Ok(());
                     };
                     let result = match grant {
@@ -922,4 +940,29 @@ fn coordinates(x: u16, y: u16, width: f64, height: f64, video: VideoFormat) -> (
         ((pixel - (canvas - target * scale) / 2.0) / scale).clamp(0.0, target - 1.0)
     };
     (map(x, vw, width), map(y, vh, height))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn authenticated_connection_waits_for_session_cleanup() -> Result<()> {
+        let session = Arc::new(Semaphore::new(1));
+        let active = session.clone().try_acquire_owned()?;
+        let (mut signaling, _client) = tokio::io::duplex(16);
+        let admitted = admit_session(session.clone(), &mut signaling);
+        tokio::pin!(admitted);
+        tokio::select! {
+            biased;
+            _ = &mut admitted => panic!("connection was admitted before session cleanup"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(active);
+        let next = admitted.await?;
+        assert_eq!(session.available_permits(), 0);
+        drop(next);
+        assert_eq!(session.available_permits(), 1);
+        Ok(())
+    }
 }

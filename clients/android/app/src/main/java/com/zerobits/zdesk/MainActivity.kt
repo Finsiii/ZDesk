@@ -118,6 +118,9 @@ private fun sessionProblem(message: String, path: ConnectionPath?): SessionProbl
         "capture" in reason || "pipewire" in reason || "portal" in reason -> SessionProblem(
             "The laptop couldn’t share its screen", "Check the screen sharing permission and make sure the laptop is unlocked.",
         )
+        "close_notify" in reason || "early eof" in reason || "unexpected eof" in reason -> SessionProblem(
+            "The laptop closed the connection", "If another ZDesk session is open, disconnect it and try again.",
+        )
         path == ConnectionPath.Tailscale || "tailscale" in reason -> SessionProblem(
             "The laptop is unreachable", "Check that ZDesk is running on the laptop and both devices are signed in to the same tailnet.",
         )

@@ -15,20 +15,20 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,8 +39,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -64,6 +65,7 @@ internal fun WorkspaceTerminal(
     var selected by remember(defaultShell) { mutableStateOf("default") }
     var pickShell by remember { mutableStateOf(false) }
     var control by remember(active) { mutableStateOf(false) }
+    var extraKeys by remember(active) { mutableStateOf(false) }
     var terminal by remember { mutableStateOf<TerminalViewport?>(null) }
     val frame = remember(screen) { screen?.let(TerminalFrame::read) }
     fun input(value: String) {
@@ -79,18 +81,25 @@ internal fun WorkspaceTerminal(
         type(value)
     }
 
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier.background(TerminalColors.background)) {
         if (!typing || !active) Row(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (active) {
-                Text(shellLabel(shell.ifBlank { defaultShell }), style = MaterialTheme.typography.titleSmall)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SessionIconButton(SessionGlyph.Keyboard, "Show keyboard") { terminal?.openKeyboard() }
-                    TextButton(onClick = close) { Text("Close terminal") }
+                Box {
+                    TextButton(onClick = { pickShell = true }) {
+                        Text(shellLabel(shell.ifBlank { defaultShell }))
+                    }
+                    DropdownMenu(expanded = pickShell, onDismissRequest = { pickShell = false }) {
+                        DropdownMenuItem(text = { Text("Close terminal") }, onClick = {
+                            pickShell = false
+                            close()
+                        })
+                    }
                 }
+                SessionIconButton(SessionGlyph.Keyboard, "Show keyboard") { terminal?.openKeyboard() }
             } else {
                 Box {
                     TextButton(onClick = { pickShell = true }, enabled = profiles.isNotEmpty()) {
@@ -115,10 +124,7 @@ internal fun WorkspaceTerminal(
             }
         }
 
-        Box(
-            Modifier.weight(1f).fillMaxWidth().clip(MaterialTheme.shapes.large)
-                .background(Color(TERMINAL_BACKGROUND)),
-        ) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { TerminalViewport(it, resize).also { viewport -> terminal = viewport } },
@@ -127,7 +133,7 @@ internal fun WorkspaceTerminal(
             )
             if (!active && view.isBlank()) {
                 Text(
-                    "Choose a shell and open the terminal",
+                    "Select a shell to start",
                     Modifier.align(Alignment.Center).padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color(TERMINAL_MUTED),
@@ -137,21 +143,61 @@ internal fun WorkspaceTerminal(
 
         if (active) {
             val arrows = if (frame?.applicationCursor == true) "\u001bO" else "\u001b["
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                TextButton(onClick = { input("\u001b") }) { Text("Esc") }
-                FilterChip(selected = control, onClick = { control = !control }, label = { Text("Ctrl") })
-                TextButton(onClick = { input("\t") }) { Text("Tab") }
-                for ((label, sequence) in listOf("←" to "D", "↑" to "A", "↓" to "B", "→" to "C")) {
-                    TextButton(onClick = { input(arrows + sequence) }) { Text(label) }
+            Column(Modifier.fillMaxWidth().background(TerminalColors.keys)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TerminalKey("Esc", Modifier.weight(1f)) { input("\u001b") }
+                    TerminalKey("Ctrl", Modifier.weight(1f), selected = control) { control = !control }
+                    TerminalKey("Tab", Modifier.weight(1f)) { input("\t") }
+                    for ((label, sequence) in terminalArrows) {
+                        TerminalKey(label, Modifier.weight(1f)) { input(arrows + sequence) }
+                    }
+                    if (!typing) {
+                        TerminalKey("Keys", Modifier.weight(1.2f), selected = extraKeys) { extraKeys = !extraKeys }
+                    }
+                }
+                if (extraKeys && !typing) {
+                    Column(Modifier.heightIn(max = 224.dp).verticalScroll(rememberScrollState())) {
+                        for (row in terminalExtraKeys) {
+                            Row(Modifier.fillMaxWidth()) {
+                                for ((label, sequence) in row) {
+                                    TerminalKey(label, Modifier.weight(1f)) { input(sequence) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
+
+@Composable
+private fun TerminalKey(label: String, modifier: Modifier = Modifier, selected: Boolean? = null, press: () -> Unit) {
+    TextButton(
+        onClick = press,
+        modifier = modifier.heightIn(min = 44.dp).semantics {
+            if (selected != null) this.selected = selected
+        },
+        contentPadding = PaddingValues(horizontal = 3.dp, vertical = 6.dp),
+    ) {
+        Text(
+            label,
+            color = if (selected == true) MaterialTheme.colorScheme.primary else Color(TERMINAL_FOREGROUND),
+            maxLines = 1,
+        )
+    }
+}
+
+private val terminalArrows = listOf("←" to "D", "↑" to "A", "↓" to "B", "→" to "C")
+private val terminalExtraKeys = listOf(
+    listOf("Home" to "\u001b[H", "PgUp" to "\u001b[5~", "PgDn" to "\u001b[6~",
+        "End" to "\u001b[F", "Ins" to "\u001b[2~", "Del" to "\u001b[3~"),
+    listOf("|", "~", "$", "`", "{", "}").map { it to it },
+    listOf("F1" to "\u001bOP", "F2" to "\u001bOQ", "F3" to "\u001bOR",
+        "F4" to "\u001bOS", "F5" to "\u001b[15~", "F6" to "\u001b[17~"),
+    listOf("F7" to "\u001b[18~", "F8" to "\u001b[19~", "F9" to "\u001b[20~",
+        "F10" to "\u001b[21~", "F11" to "\u001b[23~", "F12" to "\u001b[24~"),
+)
 
 private fun shellLabel(id: String): String = when (id) {
     "fish" -> "Fish"
@@ -165,6 +211,11 @@ private const val TERMINAL_BACKGROUND = 0xff11141a.toInt()
 private const val TERMINAL_FOREGROUND = 0xffe6edf3.toInt()
 private const val TERMINAL_MUTED = 0xff9ba8ba.toInt()
 private const val TERMINAL_CURSOR = 0xff89b9ff.toInt()
+
+internal object TerminalColors {
+    val background = Color(TERMINAL_BACKGROUND)
+    val keys = Color(0xff20242f)
+}
 
 private data class TerminalRun(
     val column: Int, val text: String, val foreground: Int?, val background: Int?, val flags: Int, val width: Int,

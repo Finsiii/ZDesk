@@ -24,9 +24,13 @@ ApplicationWindow {
     readonly property color accentInk: "#14214b"
     readonly property color selected: "#283659"
     readonly property color selectedInk: "#dce4ff"
+    readonly property color ready: "#84d5ae"
     readonly property color attention: "#ffa8a6"
     readonly property bool online: host.state === "online"
     readonly property bool offline: host.state === "offline"
+    readonly property string transportLabel: host.transport === "tailnet" ? qsTr("Tailscale") : qsTr("Local network")
+    readonly property string hostLabel: online ? (host.inUse ? qsTr("Session active") : qsTr("Ready for connections"))
+        : offline ? qsTr("Host stopped") : host.state === "starting" ? qsTr("Starting host…") : qsTr("Stopping host…")
 
     palette.window: window.color
     palette.windowText: ink
@@ -129,6 +133,7 @@ ApplicationWindow {
     component Group: Rectangle {
         color: window.surface
         radius: 10
+        border.color: window.edge
         Layout.fillWidth: true
     }
 
@@ -183,6 +188,7 @@ ApplicationWindow {
         implicitHeight: 43
         hoverEnabled: true
         checkable: true
+        autoExclusive: true
         checked: window.page === index
         onClicked: window.page = index
         leftPadding: 12
@@ -282,7 +288,7 @@ ApplicationWindow {
 
         Rectangle {
             color: window.navigation
-            Layout.preferredWidth: window.width < 860 ? 166 : 190
+            Layout.preferredWidth: window.width < 860 ? 174 : 190
             Layout.fillHeight: true
             Rectangle { width: 1; height: parent.height; anchors.right: parent.right; color: window.edge }
 
@@ -313,7 +319,7 @@ ApplicationWindow {
                     spacing: 7
                     Rectangle {
                         width: 7; height: 7; radius: 4
-                        color: window.online ? window.accent : window.outline
+                        color: window.online ? window.ready : window.outline
                     }
                     Body {
                         text: window.online ? qsTr("Host online") : window.offline ? qsTr("Host offline") : qsTr("Host busy")
@@ -336,7 +342,7 @@ ApplicationWindow {
 
                 ColumnLayout {
                     id: content
-                    width: Math.min(parent.width - 56, 820)
+                    width: Math.min(parent.width - 48, 980)
                     anchors.horizontalCenter: parent.horizontalCenter
                     y: 27
                     spacing: 18
@@ -347,7 +353,7 @@ ApplicationWindow {
                         Heading {
                             Layout.fillWidth: true
                             text: window.page === 0 ? qsTr("This computer") : window.page === 1 ? qsTr("Devices") : qsTr("Tailscale")
-                            font.pixelSize: 30
+                            font.pixelSize: 27
                         }
                         Action {
                             visible: window.page === 0
@@ -381,128 +387,161 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 17
                         Group {
-                            implicitHeight: hostSettings.implicitHeight + 28
-                            ColumnLayout {
-                                id: hostSettings
-                                x: 16
-                                y: 14
-                                width: parent.width - 32
-                                spacing: 13
-                                RowLayout {
+                            color: "#1b2130"
+                            implicitHeight: hostSummary.implicitHeight + 38
+                            RowLayout {
+                                id: hostSummary
+                                x: 19; y: 19
+                                width: parent.width - 38
+                                spacing: 14
+                                Rectangle {
+                                    Layout.preferredWidth: 44
+                                    Layout.preferredHeight: 44
+                                    radius: 9
+                                    color: window.raised
+                                    Glyph { anchors.centerIn: parent; name: "host"; tint: window.accent }
+                                }
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    spacing: 12
-                                    ColumnLayout {
+                                    spacing: 4
+                                    Heading {
                                         Layout.fillWidth: true
-                                        spacing: 3
-                                        Heading {
-                                            text: window.online ? qsTr("Host running") : window.offline ? qsTr("Host stopped")
-                                                : host.state === "starting" ? qsTr("Starting host…") : qsTr("Stopping host…")
-                                        }
-                                        Body {
-                                            Layout.fillWidth: true
-                                            visible: window.online
-                                            text: host.address + (host.inUse ? qsTr(" · Session active") : "")
-                                        }
+                                        text: window.hostLabel
+                                        font.pixelSize: 21
+                                        color: window.online ? window.ready : window.ink
                                     }
-                                    Action {
-                                        text: window.online ? qsTr("Stop host") : qsTr("Start host")
-                                        primary: !window.online
-                                        enabled: (window.online || window.offline) && !host.loginBusy && !host.removeBusy
-                                        onClicked: window.online ? stopDialog.open() : host.start()
+                                    Body {
+                                        Layout.fillWidth: true
+                                        text: window.online && host.address.length
+                                            ? window.transportLabel + "  ·  " + host.address : window.transportLabel
                                     }
                                 }
-                                Rule {}
-                                RowLayout {
-                                    spacing: 12
-                                    Layout.fillWidth: true
-                                    ColumnLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 5
-                                        Section { text: qsTr("Connection") }
-                                        Choice {
-                                            Layout.fillWidth: true
-                                            enabled: window.offline
-                                            model: [qsTr("Local network"), qsTr("Tailscale")]
-                                            currentIndex: host.transport === "tailnet" ? 1 : 0
-                                            onActivated: index => host.setTransport(index === 1 ? "tailnet" : "lan")
-                                            Accessible.name: qsTr("Host connection")
-                                        }
-                                    }
-                                    ColumnLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 5
-                                        Section { text: qsTr("Files access") }
-                                        Choice {
-                                            Layout.fillWidth: true
-                                            enabled: window.offline
-                                            model: [qsTr("ZDesk-Share · read only"), qsTr("Linux filesystem · read only")]
-                                            currentIndex: host.scope === "system" ? 1 : 0
-                                            onActivated: index => host.setScope(index === 1 ? "system" : "share")
-                                            Accessible.name: qsTr("File access scope")
-                                        }
-                                    }
-                                }
-                                Body {
-                                    visible: window.online && host.fileRoot.length > 0
-                                    Layout.fillWidth: true
-                                    text: qsTr("Shared path  %1").arg(host.fileRoot)
+                                Action {
+                                    text: window.online ? qsTr("Stop host") : qsTr("Start host")
+                                    primary: !window.online
+                                    enabled: (window.online || window.offline) && !host.loginBusy && !host.removeBusy
+                                    onClicked: window.online ? stopDialog.open() : host.start()
                                 }
                             }
                         }
 
-                        Group {
-                            implicitHeight: pairSettings.implicitHeight + 28
-                            ColumnLayout {
-                                id: pairSettings
-                                x: 16
-                                y: 14
-                                width: parent.width - 32
-                                spacing: 9
-                                Heading { text: qsTr("Pair a phone") }
-                                GridLayout {
-                                    Layout.fillWidth: true
-                                    columns: 2
-                                    rowSpacing: 3
-                                    columnSpacing: 18
-                                    Option { id: control; text: qsTr("Keyboard and pointer"); checked: true; Layout.fillWidth: true }
-                                    Option { id: metrics; text: qsTr("System metrics"); checked: true; Layout.fillWidth: true }
-                                    Option { id: files; text: qsTr("Read files"); Layout.fillWidth: true }
-                                    Option { id: terminal; text: qsTr("Remote terminal"); Layout.fillWidth: true }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: width >= 720 ? 2 : 1
+                            columnSpacing: 14
+                            rowSpacing: 14
+
+                            Group {
+                                Layout.preferredWidth: 1
+                                Layout.fillHeight: true
+                                implicitHeight: hostSettings.implicitHeight + 34
+                                ColumnLayout {
+                                    id: hostSettings
+                                    x: 17; y: 17
+                                    width: parent.width - 34
+                                    spacing: 8
+                                    Heading { text: qsTr("Host settings"); Layout.bottomMargin: 4 }
+                                    Section { text: qsTr("Connection") }
+                                    Choice {
+                                        Layout.fillWidth: true
+                                        enabled: window.offline
+                                        model: [qsTr("Local network"), qsTr("Tailscale")]
+                                        currentIndex: host.transport === "tailnet" ? 1 : 0
+                                        onActivated: index => host.setTransport(index === 1 ? "tailnet" : "lan")
+                                        Accessible.name: qsTr("Host connection")
+                                    }
+                                    Section { text: qsTr("Files access"); Layout.topMargin: 4 }
+                                    Choice {
+                                        Layout.fillWidth: true
+                                        enabled: window.offline
+                                        model: [qsTr("ZDesk-Share · read only"), qsTr("Linux filesystem · read only")]
+                                        currentIndex: host.scope === "system" ? 1 : 0
+                                        onActivated: index => host.setScope(index === 1 ? "system" : "share")
+                                        Accessible.name: qsTr("File access scope")
+                                    }
+                                    Body {
+                                        visible: window.online && host.fileRoot.length > 0
+                                        Layout.fillWidth: true
+                                        text: qsTr("Shared path  %1").arg(host.fileRoot)
+                                        wrapMode: Text.Wrap
+                                    }
                                 }
-                                Body {
-                                    visible: terminal.checked
-                                    Layout.fillWidth: true
-                                    text: qsTr("Terminal commands run as your Linux user.")
-                                }
-                                Action {
-                                    Layout.alignment: Qt.AlignRight
-                                    text: qsTr("Show pairing QR")
-                                    primary: true
-                                    enabled: window.online
-                                    onClicked: host.pair(control.checked, metrics.checked, files.checked, terminal.checked)
+                            }
+
+                            Group {
+                                Layout.preferredWidth: 1
+                                Layout.fillHeight: true
+                                implicitHeight: pairSettings.implicitHeight + 34
+                                ColumnLayout {
+                                    id: pairSettings
+                                    x: 17; y: 17
+                                    width: parent.width - 34
+                                    spacing: 8
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Heading { text: qsTr("Pair a phone"); Layout.fillWidth: true }
+                                        Glyph { name: "qr" }
+                                    }
+                                    Section { text: qsTr("Device permissions"); Layout.topMargin: 4 }
+                                    GridLayout {
+                                        Layout.fillWidth: true
+                                        columns: width >= 355 ? 2 : 1
+                                        rowSpacing: 1
+                                        columnSpacing: 15
+                                        Option { id: control; text: qsTr("Keyboard and pointer"); checked: true }
+                                        Option { id: metrics; text: qsTr("System metrics"); checked: true }
+                                        Option { id: files; text: qsTr("Read files") }
+                                        Option { id: terminal; text: qsTr("Remote terminal") }
+                                    }
+                                    Body {
+                                        Layout.fillWidth: true
+                                        visible: terminal.checked || !window.online
+                                        text: !window.online ? qsTr("Start the host to generate a pairing code.")
+                                            : qsTr("Terminal commands run as your Linux user.")
+                                    }
+                                    Action {
+                                        Layout.topMargin: 4
+                                        text: qsTr("Show pairing QR")
+                                        primary: true
+                                        enabled: window.online
+                                        onClicked: host.pair(control.checked, metrics.checked, files.checked, terminal.checked)
+                                    }
                                 }
                             }
                         }
                     }
 
-                    Group {
+                    ColumnLayout {
                         visible: window.page === 1
-                        implicitHeight: devices.implicitHeight + 28
-                        ColumnLayout {
-                            id: devices
-                            x: 16; y: 14
-                            width: parent.width - 32
-                            spacing: 13
+                        Layout.fillWidth: true
+                        spacing: 14
+
+                        Group {
+                            implicitHeight: outgoing.implicitHeight + 34
                             RowLayout {
-                                Layout.fillWidth: true
+                                id: outgoing
+                                x: 17; y: 17
+                                width: parent.width - 34
+                                spacing: 12
+                                Glyph { name: "outgoing"; tint: window.accent }
                                 Heading { text: qsTr("Connect to a desktop"); Layout.fillWidth: true }
                                 Action { text: qsTr("Open client"); primary: true; onClicked: host.openClient() }
                             }
-                            Rule {}
+                        }
+                        Group {
+                            implicitHeight: pairedDevices.implicitHeight + 34
                             RowLayout {
-                                Layout.fillWidth: true
+                                id: pairedDevices
+                                x: 17; y: 17
+                                width: parent.width - 34
+                                spacing: 12
+                                Glyph { name: "devices" }
                                 Heading { text: qsTr("Paired devices"); Layout.fillWidth: true }
                                 Body { text: window.online ? String(host.paired) : qsTr("Host offline") }
+                                Action {
+                                    text: qsTr("Pair a phone")
+                                    onClicked: window.page = 0
+                                }
                             }
                         }
                     }
@@ -512,19 +551,33 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 12
 
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Rectangle {
-                                width: 7; height: 7; radius: 4
-                                color: window.online && host.transport === "tailnet" ? window.accent : window.outline
-                            }
-                            Body { text: host.auth; Layout.fillWidth: true }
-                            Action {
-                                visible: window.offline && host.account.length > 0 && host.accounts.length > 0
-                                    && !host.loginBusy && !host.removeBusy
-                                text: qsTr("Check sign-in")
-                                onClicked: host.signIn()
+                        Group {
+                            implicitHeight: tailnetStatus.implicitHeight + 34
+                            RowLayout {
+                                id: tailnetStatus
+                                x: 17; y: 17
+                                width: parent.width - 34
+                                spacing: 12
+                                Glyph {
+                                    name: "network"
+                                    tint: window.online && host.transport === "tailnet" ? window.ready : window.secondary
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Heading { text: host.auth; Layout.fillWidth: true }
+                                    Body {
+                                        Layout.fillWidth: true
+                                        visible: host.accounts.length === 0
+                                        text: qsTr("Use Tailscale to reach this computer outside your local network.")
+                                    }
+                                }
+                                Action {
+                                    visible: window.offline && host.account.length > 0 && host.accounts.length > 0
+                                        && !host.loginBusy && !host.removeBusy
+                                    text: qsTr("Check sign-in")
+                                    onClicked: host.signIn()
+                                }
                             }
                         }
 

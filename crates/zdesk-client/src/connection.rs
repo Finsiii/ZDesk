@@ -18,6 +18,7 @@ pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
                         | ErrorKind::NetworkUnreachable
                         | ErrorKind::NotConnected
                         | ErrorKind::TimedOut
+                        | ErrorKind::UnexpectedEof
                 )
             })
     })

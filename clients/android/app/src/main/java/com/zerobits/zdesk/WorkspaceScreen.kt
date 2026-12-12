@@ -108,8 +108,18 @@ internal fun WorkspaceScreen(
     val firstPage = requested?.takeIf { it in available }
         ?: WorkspacePage.Metrics.takeIf { it in available } ?: available.firstOrNull()
     var page by remember(handle, firstPage) { mutableStateOf(firstPage) }
-    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-        if (!typing) WorkspaceHeader(deviceName, details, page, doctor, disconnect)
+    val terminal = page == WorkspacePage.Terminal
+    Column(
+        Modifier.fillMaxSize()
+            .then(if (terminal) Modifier.background(TerminalColors.background) else Modifier)
+            .safeDrawingPadding().imePadding(),
+    ) {
+        if (!typing) WorkspaceHeader(
+            deviceName, details, page, doctor, disconnect,
+            back = { if (terminal && firstPage != page) page = firstPage else disconnect() },
+            destinations = if (terminal) available.filter { it != WorkspacePage.Terminal } else emptyList(),
+            navigate = { page = it },
+        )
         if (firstPage == null) {
             Text("The host granted no workspace permissions.", Modifier.padding(16.dp))
             return@Column
@@ -134,7 +144,10 @@ internal fun WorkspaceScreen(
                 clipboard.setPrimaryClip(clip)
             }
         }
-        Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+        Column(
+            Modifier.weight(1f).fillMaxWidth()
+                .then(if (terminal) Modifier else Modifier.padding(horizontal = 14.dp, vertical = 8.dp)),
+        ) {
             when (active) {
                 WorkspacePage.Metrics -> MetricsPage(workspace.metrics)
                 WorkspacePage.Files -> FilesPage(
@@ -149,7 +162,7 @@ internal fun WorkspaceScreen(
         if (workspace.error.isNotEmpty()) {
             Text(workspace.error, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
         }
-        if (!typing) {
+        if (!typing && !terminal) {
             WorkspaceTabs(available, active, !workspace.transferring) { page = it }
         }
     }
@@ -194,6 +207,7 @@ private fun WorkspaceTabs(
 @Composable
 private fun WorkspaceHeader(
     name: String, details: ConnectionDetails, page: WorkspacePage?, doctor: () -> Unit, disconnect: () -> Unit,
+    back: () -> Unit, destinations: List<WorkspacePage>, navigate: (WorkspacePage) -> Unit,
 ) {
     val route = when (details.connectionType) {
         "lan" -> "LAN · No video"
@@ -203,17 +217,26 @@ private fun WorkspaceHeader(
         else -> "No video"
     }
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 6.dp),
+    val compact = page == WorkspacePage.Terminal
+    Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else 56.dp).padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        DeviceIconButton(DeviceGlyph.Arrow, "Disconnect from $name", disconnect)
+        DeviceIconButton(DeviceGlyph.Arrow, if (compact) "Back" else "Disconnect from $name", back)
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (page != null) Text(page.title, style = MaterialTheme.typography.bodySmall)
-            Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!compact) {
+                if (page != null) Text(page.title, style = MaterialTheme.typography.bodySmall)
+                Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         Box {
             SessionIconButton(SessionGlyph.More, "Workspace options") { menu = true }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                for (destination in destinations) {
+                    DropdownMenuItem(text = { Text(destination.title) }, onClick = {
+                        menu = false
+                        navigate(destination)
+                    })
+                }
                 DropdownMenuItem(
                     text = { Text("Connection Doctor") },
                     onClick = { menu = false; doctor() },

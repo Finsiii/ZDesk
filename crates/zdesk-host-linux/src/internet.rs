@@ -9,7 +9,7 @@ use zdesk_core::{
     signaling::SessionGrant,
 };
 
-use crate::{Sessions, pairing::Authentication, stream, workspace};
+use crate::{Sessions, admit_session, pairing::Authentication, stream, workspace};
 
 pub(super) struct Registration {
     address: SocketAddr,
@@ -46,11 +46,8 @@ impl Registration {
                     rendezvous::register(self.address, &self.identity, self.profile.pin()?).await?;
                 tracing::info!("ZDesk rendezvous registered");
                 let stream = pending.wait().await?;
-                let (tls, grant) = signaling.signaling()?.accept_session_stream(stream).await?;
-                let lease = session
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| anyhow::anyhow!("another desktop session is active"))?;
+                let (mut tls, grant) = signaling.signaling()?.accept_session_stream(stream).await?;
+                let lease = admit_session(session.clone(), &mut tls).await?;
                 Ok((tls, grant, lease))
             };
             let result = tokio::select! {

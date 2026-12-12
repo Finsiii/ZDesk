@@ -12,7 +12,7 @@ use zdesk_core::{
     tailscale::{Listener, Node},
 };
 
-use crate::{Sessions, pairing::Authentication, stream, workspace};
+use crate::{Sessions, admit_session, pairing::Authentication, stream, workspace};
 
 pub(super) async fn serve(
     node: Arc<Node>,
@@ -43,8 +43,7 @@ pub(super) async fn serve(
                         _ = stopped.changed() => return,
                         result = signaling.accept(socket, allow_pairing) => result,
                     };
-                    drop(handshake);
-                    let (tls, grant) = match accepted {
+                    let (mut tls, grant) = match accepted {
                         Ok(Some(value)) => value,
                         Ok(None) => {
                             tracing::info!("a new ZDesk device was paired over Tailscale");
@@ -55,7 +54,15 @@ pub(super) async fn serve(
                             return;
                         }
                     };
-                    let Ok(_lease) = session.try_acquire_owned() else { return };
+                    let admitted = tokio::select! {
+                        _ = stopped.changed() => return,
+                        result = admit_session(session, &mut tls) => result,
+                    };
+                    drop(handshake);
+                    let Ok(_lease) = admitted else {
+                        tracing::debug!("authorized Tailscale connection timed out waiting for the active session");
+                        return;
+                    };
                     let result = async {
                         let overlay = OverlayTransport::new(remote, node.datagrams(remote)?)?;
                         run_session(tls, grant, overlay, &sessions, stopped).await

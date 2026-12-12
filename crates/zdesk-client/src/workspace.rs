@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_workspace_reconnects_without_replaying_requests() -> Result<()> {
+    async fn workspace_recovers_from_initial_tls_eof_and_reconnects_without_replay() -> Result<()> {
         use zdesk_core::{
             identity::{Identity, decode_certificate},
             signaling::{SessionGrant, SignalingServer, WorkspaceTrust},
@@ -316,6 +316,11 @@ mod tests {
         std::fs::remove_file(identity)?;
         let handle = opened?;
         let result = timeout(Duration::from_secs(10), async {
+            let (socket, _) = listener.accept().await?;
+            let (tls, grant) = server.accept_session(socket).await?;
+            assert_eq!(grant, SessionGrant::Workspace { access });
+            drop(tls);
+
             let accept = || async {
                 let (socket, _) = listener.accept().await?;
                 let (tls, grant) = server.accept_session(socket).await?;
