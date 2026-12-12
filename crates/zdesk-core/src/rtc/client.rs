@@ -16,7 +16,6 @@ use webrtc::{
         RTCRtpTransceiverInit, rtp_codec::RTPCodecType,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
-    stats::StatsReportType,
     track::track_remote::TrackRemote,
 };
 
@@ -32,6 +31,7 @@ use crate::{
 use super::{
     ClientProfile, ConnectionType, Frame, MAX_OPUS_BYTES, OPUS_CLOCK_RATE, OverlayTransport, Peer,
     PeerTransport,
+    latency::Probe,
     lease::Lease,
     private_address, sdp_has_opus,
     video::{Assembly, Reorder},
@@ -48,7 +48,9 @@ pub struct ClientSession {
     signaling: Lease,
     channel: Arc<RTCDataChannel>,
     frames: mpsc::Receiver<Frame>,
+    keyframe_request: mpsc::Sender<()>,
     stats: watch::Receiver<Option<HostStats>>,
+    latency: Arc<Probe>,
     audio_packets: Option<mpsc::Receiver<AudioPacket>>,
     pub format: VideoFormat,
     pub control: bool,
@@ -125,8 +127,12 @@ impl ClientSession {
         let policy = transport.policy();
         let mut peer = Peer::new(transport, true).await?;
         let (frame_tx, frames) = mpsc::channel(4);
+        let (keyframe_request, pending_refresh) = mpsc::channel(1);
+        let mut pending_refresh = Some(pending_refresh);
         let (audio_tx, audio_packets) = mpsc::channel(8);
         let (stats_tx, stats) = watch::channel(None::<HostStats>);
+        let latency = Arc::new(Probe::default());
+        let probe = Arc::clone(&latency);
         let mut stats_channel_seen = false;
         peer.on_data_channel(Box::new(move |channel| {
             if stats_channel_seen || channel.label() != STATS_CHANNEL {
@@ -135,9 +141,12 @@ impl ClientSession {
                 });
             }
             stats_channel_seen = true;
+            probe.attach(&channel);
+            let probe = Arc::clone(&probe);
             let sender = stats_tx.clone();
             channel.on_message(Box::new(move |message| {
                 if !message.is_string
+                    && !probe.receive(&message.data)
                     && let Ok(stats) = HostStats::decode(&message.data)
                 {
                     sender.send_if_modified(|current| {
@@ -179,35 +188,42 @@ impl ClientSession {
                 return Box::pin(async {});
             }
             track_seen = true;
+            let mut refresh = pending_refresh
+                .take()
+                .expect("first video track owns refresh queue");
             let frames = frame_tx.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
                 let mut assembly = Assembly::default();
                 let mut reorder = Reorder::default();
-                let mut last_frame = Instant::now();
-                let mut last_request = last_frame;
+                let mut last_request: Option<Instant> = None;
                 loop {
                     if frames.is_closed() {
                         return;
                     }
-                    match timeout(reorder.wait(), track.read_rtp()).await {
-                        Ok(Ok((packet, _))) => reorder.push(packet),
-                        Ok(Err(_)) => return,
-                        Err(_) => {}
+                    tokio::select! {
+                        request = refresh.recv() => {
+                            if request.is_none() { return; }
+                            assembly.discard_until_keyframe();
+                        }
+                        packet = timeout(reorder.wait(), track.read_rtp()) => match packet {
+                            Ok(Ok((packet, _))) => reorder.push(packet),
+                            Ok(Err(_)) => return,
+                            Err(_) => {}
+                        }
                     }
                     let now = Instant::now();
                     while let Some(packet) = reorder.pop(now) {
-                        if let Some(frame) = assembly.push(packet) {
-                            if frames.try_send(frame).is_err() {
-                                assembly.discard_until_keyframe();
-                            } else {
-                                last_frame = now;
-                            }
+                        if let Some(frame) = assembly.push(packet)
+                            && frames.try_send(frame).is_err()
+                        {
+                            assembly.discard_until_keyframe();
                         }
                     }
                     if assembly.needs_keyframe()
-                        && now.duration_since(last_frame) > Duration::from_millis(500)
-                        && now.duration_since(last_request) > Duration::from_millis(500)
+                        && last_request.is_none_or(|last| {
+                            now.duration_since(last) >= Duration::from_millis(300)
+                        })
                     {
                         let Some(peer) = connection.upgrade() else {
                             return;
@@ -218,7 +234,7 @@ impl ClientSession {
                                 media_ssrc: track.ssrc(),
                             })])
                             .await;
-                        last_request = now;
+                        last_request = Some(now);
                     }
                 }
             });
@@ -276,7 +292,9 @@ impl ClientSession {
             signaling: Lease::new(signaling, policy.uses_heartbeat()),
             channel,
             frames,
+            keyframe_request,
             stats,
+            latency,
             audio_packets: audio.then_some(audio_packets),
             format,
             control: answer.control,
@@ -304,21 +322,13 @@ impl ClientSession {
         }
     }
 
+    pub fn request_keyframe(&self) {
+        let _ = self.keyframe_request.try_send(());
+    }
+
     pub fn round_trip_time(&self) -> impl Future<Output = Option<Duration>> + use<> {
-        let connection = Arc::clone(&self.peer.connection);
-        async move {
-            let report = timeout(Duration::from_millis(150), connection.get_stats())
-                .await
-                .ok()?;
-            report.reports.values().find_map(|stats| match stats {
-                StatsReportType::CandidatePair(pair)
-                    if pair.nominated && pair.current_round_trip_time > 0.0 =>
-                {
-                    Duration::try_from_secs_f64(pair.current_round_trip_time).ok()
-                }
-                _ => None,
-            })
-        }
+        let latency = Arc::clone(&self.latency);
+        async move { latency.measure().await }
     }
 
     pub async fn send_input(&self, input: Input) -> Result<()> {

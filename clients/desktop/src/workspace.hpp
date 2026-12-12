@@ -51,6 +51,7 @@ private:
     void showTransfer();
 
     int64_t handle_ = 0;
+    uint32_t generation_ = 0;
     QString pending_;
     QString path_;
     QString requestedPath_;

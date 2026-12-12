@@ -18,7 +18,7 @@ internal class RemoteSurface(
     private val handle: Long,
     private val width: Int,
     private val height: Int,
-    onRendered: (String, Long) -> Unit,
+    onRendered: (String, VideoPlayback) -> Unit,
     onError: (String) -> Unit,
     private val releaseShortcutModifiers: () -> Unit,
 ) : FrameLayout(context) {

@@ -22,6 +22,9 @@ internal data class ConnectionDetails(
     val hostStats: HostStats? = null,
     val access: WorkspaceAccess = WorkspaceAccess(),
 ) {
+    val rttLabel: String
+        get() = if (rttUs > 0) "RTT ${decimal(rttUs / 1000.0)} ms" else "RTT —"
+
     val tailscalePathLabel: String?
         get() = when (tailscalePath) {
             "direct" -> "Direct P2P"

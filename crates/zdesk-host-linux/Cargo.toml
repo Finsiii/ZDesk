@@ -30,6 +30,6 @@ tracing-subscriber.workspace = true
 x11rb = { version = "0.13", features = ["xtest", "xfixes", "damage", "shm", "randr"] }
 zdesk-core.workspace = true
 webrtc.workspace = true
-rustix = { version = "1", features = ["fs", "process", "pty", "termios"] }
+rustix = { version = "1", features = ["event", "fs", "process", "pty", "termios"] }
 gstreamer-video = "0.24"
 vt100 = "0.18.1"

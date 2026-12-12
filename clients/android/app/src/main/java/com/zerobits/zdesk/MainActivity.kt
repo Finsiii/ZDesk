@@ -137,7 +137,8 @@ class MainActivity : ComponentActivity() {
     private var lastReport by mutableStateOf("")
     private var diagnosticReport by mutableStateOf<String?>(null)
     private var codec by mutableStateOf("")
-    private var rendered by mutableLongStateOf(0)
+    private var playback by mutableStateOf(VideoPlayback())
+    private val rendered get() = playback.rendered
     private var audioLevel by mutableStateOf(1f)
     private var audioMuted by mutableStateOf(false)
     private var audioFailed by mutableStateOf(false)
@@ -322,7 +323,7 @@ class MainActivity : ComponentActivity() {
                                 )) {
                                     decoder.detach()
                                     heldModifiers = emptySet()
-                                    rendered = 0
+                                    playback = VideoPlayback()
                                     codec = ""
                                 }
                                 details = next
@@ -631,7 +632,7 @@ class MainActivity : ComponentActivity() {
             diagnosticReport = null
             details = ConnectionDetails()
             codec = ""
-            rendered = 0
+            playback = VideoPlayback()
             workspaceMode = workspace
             if (path == ConnectionPath.Tailscale || path == null && isTailnetEndpoint(address)) {
                 monitorTailscaleNetwork()
@@ -803,7 +804,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         val dimensions = "${description.width} × ${description.height}"
-        val videoStatus = if (codec.isBlank()) dimensions else "$dimensions · $rendered rendered"
+        val videoStatus = buildList {
+            add(description.rttLabel)
+            playback.fps?.let { add("$it fps") }
+            playback.decodeMs?.let { add("Decode $it ms") }
+        }.joinToString(" · ")
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             if (!desktopFullscreen) {
                 Row(
@@ -816,11 +821,15 @@ class MainActivity : ComponentActivity() {
                             overflow = TextOverflow.Ellipsis)
                         val connectionLabel = if (description.control) path else "$path · View only"
                         Text(
-                            if (landscape) "$connectionLabel · $videoStatus" else connectionLabel,
+                            if (landscape) "$connectionLabel · $dimensions" else connectionLabel,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
+                        if (landscape) {
+                            Text(videoStatus, style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        }
                     }
                     if (description.control) {
                         SessionIconButton(SessionGlyph.Keyboard, keyboardLabel) { keyboard = !keyboard }
@@ -837,11 +846,11 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.aspectRatio(description.width.toFloat() / description.height, matchHeightConstraintsFirst = landscape),
                         factory = { context ->
                             RemoteSurface(context, decoder, session, description.width, description.height,
-                                onRendered = { decoderName, count ->
+                                onRendered = { decoderName, sample ->
                                     runOnUiThread {
                                         if (handle == session && details.generation == description.generation) {
                                             codec = decoderName
-                                            rendered = count
+                                            playback = sample
                                         }
                                     }
                                 },
@@ -895,6 +904,8 @@ class MainActivity : ComponentActivity() {
                         color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.94f),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(videoStatus, Modifier.padding(start = 12.dp),
+                                style = MaterialTheme.typography.labelSmall)
                             if (description.control) {
                                 SessionIconButton(SessionGlyph.Keyboard, keyboardLabel) { keyboard = !keyboard }
                             }
@@ -906,7 +917,7 @@ class MainActivity : ComponentActivity() {
             if (description.control && shortcuts) ShortcutRow()
             if (!landscape && !desktopFullscreen && !keyboard && description.width > 0) {
                 Text(
-                    videoStatus,
+                    "$dimensions · $videoStatus" + if (rendered > 0) " · $rendered rendered" else "",
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,

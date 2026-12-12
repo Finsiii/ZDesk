@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     process::{
         Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, geteuid, getpid, pidfd_open,
@@ -68,7 +69,7 @@ impl Terminal {
                 "profiles":available, "default_shell":default_shell
             }));
         };
-        pty.update()?;
+        pty.update(op == "terminal_send")?;
         let active = pty.active()?;
         let snapshot = pty.snapshot(active);
         if !active {
@@ -277,7 +278,19 @@ impl Pty {
         Ok(())
     }
 
-    fn update(&mut self) -> Result<()> {
+    fn update(&mut self, interactive: bool) -> Result<()> {
+        let written = self.flush_input()?;
+        if interactive && written > 0 {
+            let echo_window = Timespec {
+                tv_sec: 0,
+                tv_nsec: 8_000_000,
+            };
+            let mut ready = [PollFd::new(&self.master, PollFlags::IN)];
+            match poll(&mut ready, Some(&echo_window)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error).context("Wait for terminal echo"),
+            }
+        }
         let mut bytes_read = 0;
         let mut buffer = [0; 4096];
         while bytes_read < OUTPUT_PER_POLL {
@@ -293,20 +306,28 @@ impl Pty {
                 Err(error) => return Err(error).context("Read terminal output"),
             }
         }
-        if !self.input.is_empty() {
-            match self.master.write(&self.input) {
-                Ok(written) => {
-                    self.input.drain(..written);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) || error.raw_os_error() == Some(libc::EIO) => {}
-                Err(error) => return Err(error).context("Write terminal input"),
-            }
-        }
         Ok(())
+    }
+
+    fn flush_input(&mut self) -> Result<usize> {
+        if self.input.is_empty() {
+            return Ok(0);
+        }
+        match self.master.write(&self.input) {
+            Ok(written) => {
+                self.input.drain(..written);
+                Ok(written)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) || error.raw_os_error() == Some(libc::EIO) =>
+            {
+                Ok(0)
+            }
+            Err(error) => Err(error).context("Write terminal input"),
+        }
     }
 
     fn snapshot(&self, active: bool) -> Value {

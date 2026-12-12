@@ -362,6 +362,7 @@ impl HostSession {
 }
 
 fn stats_writer(channel: Arc<RTCDataChannel>) -> watch::Sender<Bytes> {
+    super::latency::respond(&channel);
     let (sender, mut samples) = watch::channel(Bytes::new());
     tokio::spawn(async move {
         while samples.changed().await.is_ok() {

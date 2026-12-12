@@ -173,7 +173,8 @@ else
 import re
 import sys
 import xml.etree.ElementTree as ET
-node = next(node for node in ET.parse(sys.argv[1]).iter("node") if node.get("text") == sys.argv[2])
+node = next(node for node in ET.parse(sys.argv[1]).iter("node")
+            if sys.argv[2] in (node.get("text"), node.get("content-desc")))
 x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
 print((x1 + x2) // 2, (y1 + y2) // 2)
 PY
@@ -401,7 +402,7 @@ PY
     dump_ui
     tap_label 'Open terminal'
     dump_ui
-    tap_label 'Terminal input'
+    tap_label 'Show keyboard'
     "${adb[@]}" shell "input text 'echo%sZDESK-WORKSPACE\$((80+1))'"
     "${adb[@]}" shell input keyevent KEYCODE_ENTER
     if "${adb[@]}" shell dumpsys input_method | grep -F 'mInputShown=true' >/dev/null; then

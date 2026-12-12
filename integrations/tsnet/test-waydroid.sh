@@ -127,10 +127,6 @@ if [[ "$pair_qr" == 1 ]]; then
     grep -q '"control":true' "$fixture/host.paired.json"
     printf 'Waydroid scanned a real QR and opened the embedded Tailscale session automatically\n'
 fi
-if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
-    mkdir -p "$ZDESK_TEST_ARTIFACTS"
-    "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-tailscale-desktop.png"
-fi
 if [[ "$pair_qr" == 1 ]]; then tap_ui content-desc 'Remote desktop'; fi
 "${adb[@]}" shell input keyevent KEYCODE_Z KEYCODE_ENTER
 for _ in {1..50}; do
@@ -138,18 +134,25 @@ for _ in {1..50}; do
     sleep 0.1
 done
 grep -qx z "$fixture/received"
+for _ in {1..8}; do
+    read_ui
+    if grep -Eq 'RTT [0-9]+\.[0-9]+ ms' "$fixture/view.xml"; then break; fi
+done
+grep -Eo 'RTT [0-9]+\.[0-9]+ ms' "$fixture/view.xml" | sort -u
+if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+    mkdir -p "$ZDESK_TEST_ARTIFACTS"
+    "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-tailscale-desktop.png"
+fi
 if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
-    read_ui
-    before="$(sed -nE 's/.* ([0-9]+) rendered".*/\1/p' "$fixture/view.xml")"
-    [[ "$before" =~ ^[0-9]+$ ]]
     sleep "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
-    read_ui
-    after="$(sed -nE 's/.* ([0-9]+) rendered".*/\1/p' "$fixture/view.xml")"
-    [[ "$after" =~ ^[0-9]+$ ]]
-    (( after > before ))
+    for _ in {1..8}; do
+        read_ui
+        if grep -Eq 'RTT [0-9]+\.[0-9]+ ms · [1-9][0-9]* fps' "$fixture/view.xml"; then break; fi
+    done
+    grep -Eo 'RTT [0-9]+\.[0-9]+ ms · [1-9][0-9]* fps' "$fixture/view.xml" | sort -u
     "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
     ! grep -qE 'Session state=(reconnecting|failed)' "$fixture/android.log"
-    printf 'Waydroid rendered %d more frames over Tailscale during the hold\n' "$((after - before))"
+    printf 'Waydroid still rendered over Tailscale after %s seconds\n' "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
 fi
 "${adb[@]}" shell input keyevent KEYCODE_HOME
 for _ in {1..50}; do
@@ -185,7 +188,12 @@ if [[ "$pair_qr" == 1 ]]; then
     ! grep -Fq 'text="Upload"' "$fixture/view.xml"
     tap_ui text Terminal
     tap_ui text 'Open terminal'
-    tap_ui text 'Terminal input'
+    tap_ui content-desc 'Show keyboard'
+    read_ui
+    "${adb[@]}" shell dumpsys input_method | grep -F 'actionLabel=Enter' >/dev/null
+    if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+        "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-tailscale-terminal.png"
+    fi
     "${adb[@]}" shell 'input text "echo%sZDESK-PAIR-\$((80+1))"'
     "${adb[@]}" shell input keyevent KEYCODE_ENTER
     for _ in {1..10}; do
@@ -193,6 +201,17 @@ if [[ "$pair_qr" == 1 ]]; then
         if grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"; then break; fi
     done
     grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"
+    if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
+        sleep "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
+        "${adb[@]}" shell 'input text "echo%sZDESK-IDLE-\$((80+2))"'
+        "${adb[@]}" shell input keyevent KEYCODE_ENTER
+        for _ in {1..10}; do
+            read_ui
+            if grep -Fq 'ZDESK-IDLE-82' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'ZDESK-IDLE-82' "$fixture/view.xml"
+        printf 'Waydroid Terminal still accepted commands after %s seconds idle\n' "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
+    fi
     printf 'Waydroid opened read-only Files and Terminal using only the QR grants\n'
 fi
 printf 'Waydroid Tailscale rendered desktop video, delivered input, and displayed DERP Zero Video metrics\n'

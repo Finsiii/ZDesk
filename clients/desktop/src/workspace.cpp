@@ -250,6 +250,7 @@ QWidget *Workspace::clipboardPage() {
 void Workspace::attach(int64_t handle, const QJsonObject &details) {
     detach();
     handle_ = handle;
+    generation_ = static_cast<uint32_t>(details.value(QStringLiteral("generation")).toInteger());
     const auto access = details.value(QStringLiteral("access")).toObject();
     const auto route = details.value(QStringLiteral("connection_type")).toString();
     route_->setText(route == QStringLiteral("lan") ? tr("Workspace · LAN · No video") :
@@ -304,7 +305,8 @@ bool Workspace::request(const QString &operation, QJsonObject arguments) {
     if (transfer_ && !isTransferOperation(operation)) return false;
     arguments.insert(QStringLiteral("op"), operation);
     const auto payload = QJsonDocument(arguments).toJson(QJsonDocument::Compact);
-    if (!pending_.isEmpty() || zdesk_workspace_request(handle_, payload.constData()) != 1) return false;
+    if (!pending_.isEmpty() ||
+        zdesk_workspace_request_for_generation(handle_, generation_, payload.constData()) != 1) return false;
     pending_ = operation;
     return true;
 }

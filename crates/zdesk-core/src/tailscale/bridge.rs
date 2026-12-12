@@ -90,7 +90,10 @@ fn symbol<T: Copy>(library: *mut c_void, name: &CStr) -> Result<T> {
 
 pub(super) fn take_fd(fd: c_int) -> io::Result<OwnedFd> {
     if fd < 0 {
-        return Err(io::Error::other("Tailscale socket unavailable"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "Tailscale socket unavailable",
+        ));
     }
     // The Go bridge transfers a fresh descriptor to the caller.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };

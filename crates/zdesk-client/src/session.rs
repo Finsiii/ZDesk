@@ -24,13 +24,14 @@ use zdesk_core::{
 };
 
 use crate::{
-    connection::{Provider, Route, Selection, config_path},
+    connection::{Provider, Route, Selection, config_path, is_transient},
     workspace,
 };
 
 const MAX_SESSIONS: usize = 4;
-const MAX_RECONNECT_ATTEMPTS: u32 = 7;
-const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 7;
+pub(crate) const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const INITIAL_ROUTE_RETRIES: u32 = 2;
 const MAX_DECODER_WAIT: Duration = Duration::from_millis(40);
 const LENGTH_MASK: u64 = (1 << 22) - 1;
 const KEYFRAME_FLAG: u64 = 1 << 22;
@@ -74,7 +75,7 @@ pub(crate) struct Session {
     rtt_us: AtomicU64,
 }
 
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
 static SESSIONS: OnceLock<Mutex<HashMap<i64, Handle>>> = OnceLock::new();
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
@@ -155,15 +156,16 @@ pub(crate) fn endpoint(
 }
 
 pub(crate) fn runtime() -> Result<&'static Runtime> {
-    if RUNTIME.get().is_none() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("zdesk-network")
-            .enable_all()
-            .build()?;
-        let _ = RUNTIME.set(runtime);
-    }
-    RUNTIME.get().context("Network runtime unavailable")
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("zdesk-network")
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("Network runtime unavailable: {error}"))
 }
 
 pub(crate) fn open(
@@ -198,7 +200,7 @@ pub(crate) fn open(
         let mut generation = 0u32;
         let mut attempts = 0u32;
         loop {
-            if generation != 0 {
+            if generation != 0 || attempts != 0 {
                 session.update(State::Reconnecting { attempt: attempts });
             }
             let started = Instant::now();
@@ -212,19 +214,23 @@ pub(crate) fn open(
             let connected = tokio::select! {
                 _ = stopped.changed() => break,
                 result = async {
-                    if generation == 0 { return connect.await; }
+                    if attempts == 0 { return connect.await; }
                     tokio::time::timeout(RECONNECT_ATTEMPT_TIMEOUT, connect).await
                         .context("Desktop reconnect attempt timed out")?
                 } => result,
             };
             let mut peer = match connected {
                 Ok(peer) => peer,
-                Err(error) if generation == 0 || attempts >= MAX_RECONNECT_ATTEMPTS => {
+                Err(error)
+                    if attempts >= MAX_RECONNECT_ATTEMPTS
+                        || (generation == 0
+                            && (attempts >= INITIAL_ROUTE_RETRIES || !is_transient(&error))) =>
+                {
                     session.fail(error);
                     return;
                 }
                 Err(_) => {
-                    if provider == Provider::Tailscale {
+                    if provider == Provider::Tailscale && attempts > 0 {
                         // Restart an idle overlay node after the existing route has failed to reconnect.
                         let stale = route.take();
                         tokio::select! {
@@ -287,7 +293,7 @@ pub(crate) fn open(
     Ok(handle)
 }
 
-async fn wait_to_reconnect(stopped: &mut watch::Receiver<bool>, attempt: u32) -> bool {
+pub(crate) async fn wait_to_reconnect(stopped: &mut watch::Receiver<bool>, attempt: u32) -> bool {
     tokio::select! {
         biased;
         _ = stopped.changed() => false,
@@ -328,9 +334,7 @@ impl Session {
                     {
                         *current = path;
                     }
-                    if let Some(rtt) = rtt {
-                        self.rtt_us.store((rtt.as_micros() as u64).max(1), Ordering::Relaxed);
-                    }
+                    self.rtt_us.store(rtt.map_or(0, |rtt| (rtt.as_micros() as u64).max(1)), Ordering::Relaxed);
                 }
                 input = self.input.recv() => {
                     let input = input?;
@@ -388,6 +392,7 @@ impl Session {
                         Ok(()) => wait_for_keyframe = false,
                         Err(TrySendError::Full(_)) => {
                             self.dropped.fetch_add(1, Ordering::Relaxed);
+                            peer.request_keyframe();
                             wait_for_keyframe = true;
                         }
                         Err(TrySendError::Disconnected(_)) => break Ok(()),
@@ -601,7 +606,9 @@ mod tests {
                 loop {
                     let state = details(handle).context("client session disappeared")?;
                     let state: serde_json::Value = serde_json::from_str(&state)?;
-                    if state["generation"] == expected {
+                    if state["generation"] == expected
+                        && state["rtt_us"].as_u64().is_some_and(|rtt| rtt > 0)
+                    {
                         return Ok(());
                     }
                     ensure!(

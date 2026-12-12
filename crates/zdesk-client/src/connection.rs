@@ -1,7 +1,27 @@
 use std::{
+    io::{self, ErrorKind},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
+
+pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause.downcast_ref::<io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::NotConnected
+                        | ErrorKind::TimedOut
+                )
+            })
+    })
+}
 
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;

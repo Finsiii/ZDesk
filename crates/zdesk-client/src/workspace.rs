@@ -15,18 +15,25 @@ use zdesk_core::rtc::{
 };
 
 use crate::{
-    connection::{Provider, Route, Selection, config_path},
-    session::{self, Handle},
+    connection::{Provider, Route, Selection, config_path, is_transient},
+    session::{
+        self, Handle, INITIAL_ROUTE_RETRIES, MAX_RECONNECT_ATTEMPTS, RECONNECT_ATTEMPT_TIMEOUT,
+        wait_to_reconnect,
+    },
 };
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum State {
     Connecting,
+    Reconnecting {
+        attempt: u32,
+    },
     Connected {
         access: WorkspaceAccess,
         connection_type: ConnectionType,
         connect_ms: u64,
+        generation: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         tailscale_path: Option<&'static str>,
     },
@@ -71,43 +78,82 @@ pub(crate) fn open(
     });
     let handle = session::insert(Handle::Workspace(Arc::clone(&session)))?;
     runtime.spawn(async move {
-        let start = Instant::now();
-        let result = tokio::select! {
-            _ = stopped.changed() => return,
-            result = async {
-                let route = Route::start(provider, address, config).await?;
-                let peer = route.workspace(&identity, &profile).await?;
-                Ok::<_, anyhow::Error>((peer, route))
-            } => result,
-        };
-        let (mut peer, route) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                session.update(State::Failed {
-                    message: format!("{error:#}"),
-                });
-                return;
+        let mut route = None;
+        let mut generation = 0u32;
+        let mut attempts = 0;
+        loop {
+            if attempts != 0 {
+                session.update(State::Reconnecting { attempt: attempts });
             }
-        };
-        session.update(State::Connected {
-            access: peer.access,
-            connection_type: peer.connection_type,
-            connect_ms: start.elapsed().as_millis() as u64,
-            tailscale_path: None,
-        });
-        let result = tokio::select! {
-            result = session.run(&mut peer, &mut queued, &mut stopped) => result,
-            result = session.observe_tailscale_path(&route), if provider == Provider::Tailscale => result,
-        };
-        session.update(match result {
-            Ok(()) => State::Closed,
-            Err(error) => State::Failed {
-                message: format!("{error:#}"),
-            },
-        });
-        if let Err(error) = peer.close().await {
-            tracing::debug!(%error, "workspace network cleanup");
+            let started = Instant::now();
+            let connect = async {
+                let active = match &mut route {
+                    Some(active) => active,
+                    vacant => vacant.insert(Route::start(provider, address, config.clone()).await?),
+                };
+                active.workspace(&identity, &profile).await
+            };
+            let connected = tokio::select! {
+                _ = stopped.changed() => break,
+                result = async {
+                    if attempts == 0 { return connect.await; }
+                    timeout(RECONNECT_ATTEMPT_TIMEOUT, connect)
+                        .await.context("Workspace reconnect attempt timed out")?
+                } => result,
+            };
+            let mut peer = match connected {
+                Ok(peer) => peer,
+                Err(error) if attempts >= MAX_RECONNECT_ATTEMPTS
+                    || (generation == 0 && (attempts >= INITIAL_ROUTE_RETRIES || !is_transient(&error))) => {
+                    session.update(State::Failed { message: format!("{error:#}") });
+                    return;
+                }
+                Err(_) => {
+                    if provider == Provider::Tailscale && attempts > 0 {
+                        let stale = route.take();
+                        tokio::select! {
+                            _ = stopped.changed() => break,
+                            _ = timeout(Duration::from_secs(6),
+                                tokio::task::spawn_blocking(move || drop(stale))) => {}
+                        }
+                    }
+                    if !wait_to_reconnect(&mut stopped, attempts).await {
+                        break;
+                    }
+                    attempts += 1;
+                    continue;
+                }
+            };
+            let Some(active) = route.as_ref() else { break };
+            attempts = 0;
+            generation = generation.wrapping_add(1).max(1);
+            session.update(State::Connected {
+                access: peer.access,
+                connection_type: peer.connection_type,
+                connect_ms: started.elapsed().as_millis() as u64,
+                generation,
+                tailscale_path: None,
+            });
+            let result = tokio::select! {
+                result = session.run(&mut peer, &mut queued, &mut stopped) => result,
+                result = session.observe_tailscale_path(active), if provider == Provider::Tailscale => result,
+            };
+            if result.is_err() {
+                session.update(State::Reconnecting { attempt: 0 });
+                if let Ok(mut exchange) = session.exchange.lock() {
+                    *exchange = Exchange::Idle;
+                    while queued.try_recv().is_ok() {}
+                }
+            }
+            if let Err(error) = peer.close().await {
+                tracing::debug!(%error, "workspace network cleanup");
+            }
+            if result.is_ok() || !wait_to_reconnect(&mut stopped, attempts).await {
+                break;
+            }
+            attempts += 1;
         }
+        session.update(State::Closed);
     });
     Ok(handle)
 }
@@ -177,12 +223,13 @@ impl Session {
         Some(details.to_string())
     }
 
-    pub(crate) fn request(&self, message: &str) -> bool {
+    pub(crate) fn request(&self, generation: Option<u32>, message: &str) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
         if !(1..=MAX_WORKSPACE_RECORD_BYTES).contains(&message.len())
-            || !self
-                .state
-                .lock()
-                .is_ok_and(|state| matches!(*state, State::Connected { .. }))
+            || !matches!(*state, State::Connected { generation: active, .. }
+                if generation.is_none_or(|generation| generation == active))
         {
             return false;
         }
@@ -229,5 +276,88 @@ mod tests {
             assert!(verified_reply(reply).is_err());
         }
         assert!(verified_reply(br#"{"ok":true,"text":"data"}"#).is_ok());
+    }
+
+    #[tokio::test]
+    async fn authenticated_workspace_reconnects_without_replaying_requests() -> Result<()> {
+        use zdesk_core::{
+            identity::{Identity, decode_certificate},
+            signaling::{SessionGrant, SignalingServer, WorkspaceTrust},
+        };
+
+        let host = Identity::generate()?;
+        let client = Identity::generate()?;
+        let access = WorkspaceAccess {
+            terminal: true,
+            ..Default::default()
+        };
+        let server = SignalingServer::with_workspace(
+            &host,
+            vec![],
+            vec![WorkspaceTrust {
+                certificate: decode_certificate(&client.public())?,
+                access,
+            }],
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let identity = std::env::temp_dir().join(format!(
+            "zdesk-workspace-reconnect-{}-{}.identity",
+            std::process::id(),
+            address.port(),
+        ));
+        client.write_new(&identity)?;
+        let opened = open(
+            &identity,
+            &address.to_string(),
+            &host.public(),
+            Selection::NativeLan,
+        );
+        std::fs::remove_file(identity)?;
+        let handle = opened?;
+        let result = timeout(Duration::from_secs(10), async {
+            let accept = || async {
+                let (socket, _) = listener.accept().await?;
+                let (tls, grant) = server.accept_session(socket).await?;
+                ensure!(
+                    grant == SessionGrant::Workspace { access },
+                    "wrong workspace grant"
+                );
+                WorkspaceSession::accept(tls, access).await
+            };
+            let wait_generation = |expected| async move {
+                let connection =
+                    session::get_workspace(handle).context("missing workspace session")?;
+                loop {
+                    let details = connection.details().context("missing workspace status")?;
+                    let state: serde_json::Value = serde_json::from_str(&details)?;
+                    if state["generation"] == expected {
+                        return Ok(connection);
+                    }
+                    ensure!(
+                        state["state"] != "failed",
+                        "workspace failed: {}",
+                        state["message"]
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (mut peer, connection) = tokio::try_join!(accept(), wait_generation(1))?;
+            let input = r#"{"op":"terminal_send","text":"example"}"#;
+            assert!(connection.request(Some(1), input));
+            assert_eq!(peer.receive().await?.as_ref(), input.as_bytes());
+            peer.close().await?;
+
+            let (mut peer, connection) = tokio::try_join!(accept(), wait_generation(2))?;
+            assert!(!connection.request(Some(1), input));
+            let poll = r#"{"op":"terminal_poll"}"#;
+            assert!(connection.request(Some(2), poll));
+            assert_eq!(peer.receive().await?.as_ref(), poll.as_bytes());
+            peer.close().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        session::close(handle);
+        result?
     }
 }

@@ -17,7 +17,7 @@ internal object NativeCore {
     @JvmStatic external fun cancelTailscaleLogin(handle: Long)
     @JvmStatic external fun updateTailscaleNetwork(interfaceName: String)
     @JvmStatic external fun openSelected(identity: String, address: String, pinned: String, selection: Int, workspace: Boolean): Long
-    @JvmStatic external fun workspaceRequest(handle: Long, request: String): Boolean
+    @JvmStatic external fun workspaceRequest(handle: Long, generation: Int, request: String): Boolean
     @JvmStatic external fun workspaceReply(handle: Long): String?
     @JvmStatic external fun details(handle: Long): String?
     @JvmStatic external fun input(handle: Long, kind: Int, a: Int, b: Int): Boolean

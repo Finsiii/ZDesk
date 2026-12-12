@@ -65,7 +65,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
@@ -79,6 +80,9 @@ internal enum class WorkspacePage(val title: String, val glyph: DeviceGlyph? = n
 }
 
 private const val CLIPBOARD_BYTES = 2048
+private const val TERMINAL_INPUT_REPLY_MS = 8L
+private const val TERMINAL_INTERACTIVE_POLL_MS = 40L
+private const val TERMINAL_IDLE_POLL_MS = 200L
 
 @Composable
 internal fun WorkspaceScreen(
@@ -115,7 +119,7 @@ internal fun WorkspaceScreen(
                 color = MaterialTheme.colorScheme.error)
         }
         val active = page?.takeIf { it in available } ?: firstPage
-        val workspace = remember(handle) { WorkspaceState(handle) }
+        val workspace = remember(handle, details.generation) { WorkspaceState(handle, details.generation) }
         BackHandler(enabled = !typing && (active != firstPage || workspace.transferring)) {
             if (!workspace.transferring) page = firstPage
         }
@@ -628,13 +632,13 @@ private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: M
         typing = typing,
         open = workspace::openTerminal,
         close = workspace::closeTerminal,
-        resize = { workspace.terminalSize = it },
+        resize = workspace::resizeTerminal,
         type = workspace::typeTerminal,
         modifier = modifier,
     )
 }
 
-private class WorkspaceState(private val handle: Long) {
+private class WorkspaceState(private val handle: Long, private val generation: Int) {
     private data class Pending(val op: String, val path: String, val pageCursor: JSONObject?)
     private data class FolderRequest(val path: String, val after: JSONObject? = null)
     private var pending: Pending? = null
@@ -644,6 +648,8 @@ private class WorkspaceState(private val handle: Long) {
     private var terminalCloseRequested = false
     private val terminalInput = StringBuilder()
     private var terminalActivityAt = 0L
+    private var terminalPolledAt = 0L
+    private val wake = Channel<Unit>(Channel.CONFLATED)
     private var transfer by mutableStateOf<WorkspaceTransfer?>(null)
     private var closed = false
     var metrics by mutableStateOf<JSONObject?>(null)
@@ -752,6 +758,13 @@ private class WorkspaceState(private val handle: Long) {
         terminalInput.clear()
         terminalCloseRequested = true
         if (pending == null && !transferring) updateTerminal()
+        wake.trySend(Unit)
+    }
+
+    fun resizeTerminal(size: IntSize) {
+        if (terminalSize == size) return
+        terminalSize = size
+        wake.trySend(Unit)
     }
 
     fun typeTerminal(text: String) {
@@ -765,6 +778,7 @@ private class WorkspaceState(private val handle: Long) {
         terminalInput.append(text)
         terminalActivityAt = SystemClock.elapsedRealtime()
         if (pending == null && !transferring) updateTerminal()
+        wake.trySend(Unit)
     }
 
     fun request(op: String, args: JSONObject = JSONObject()): Boolean {
@@ -773,8 +787,11 @@ private class WorkspaceState(private val handle: Long) {
             if (op != "terminal_poll") error = "A workspace request is in progress. Try again."
             return false
         }
-        val accepted = NativeCore.workspaceRequest(handle, args.put("op", op).toString())
-        if (accepted) pending = Pending(op, args.optString("path"), args.optJSONObject("after"))
+        val accepted = NativeCore.workspaceRequest(handle, generation, args.put("op", op).toString())
+        if (accepted) {
+            pending = Pending(op, args.optString("path"), args.optJSONObject("after"))
+            wake.trySend(Unit)
+        }
         else error = "Could not send the workspace request."
         return accepted
     }
@@ -791,10 +808,11 @@ private class WorkspaceState(private val handle: Long) {
                         updateTransferStatus()
                     } else reply(waiting, response, copyClipboard)
                 }
-            } else if (transferring) {
+            }
+            if (pending == null && transferring) {
                 transfer?.next()?.let { request(it.getString("op"), it) }
                 updateTransferStatus()
-            } else {
+            } else if (pending == null) {
                 when (page) {
                     WorkspacePage.Metrics -> {
                         val now = SystemClock.elapsedRealtime()
@@ -805,15 +823,21 @@ private class WorkspaceState(private val handle: Long) {
                     WorkspacePage.Clipboard -> Unit
                 }
             }
-            delay(when {
-                transferring -> 12
-                page == WorkspacePage.Terminal && pending != null -> 16
-                page == WorkspacePage.Terminal && (terminalInput.isNotEmpty() || terminalCloseRequested) -> 12
-                page == WorkspacePage.Terminal && terminalActive ->
-                    if (SystemClock.elapsedRealtime() - terminalActivityAt < 2_000) 75 else 240
-                pending != null -> 40
-                else -> 160
-            })
+            val interval = when {
+                transferring -> 12L
+                page == WorkspacePage.Terminal && pending != null -> {
+                    if (pending?.op != "terminal_poll" || terminalInput.isNotEmpty() ||
+                        terminalPollInterval() == TERMINAL_INTERACTIVE_POLL_MS
+                    ) TERMINAL_INPUT_REPLY_MS else 24L
+                }
+                page == WorkspacePage.Terminal && terminalActive -> {
+                    (terminalPollInterval() - (SystemClock.elapsedRealtime() - terminalPolledAt))
+                        .coerceAtLeast(TERMINAL_INPUT_REPLY_MS)
+                }
+                pending != null -> 40L
+                else -> 160L
+            }
+            withTimeoutOrNull(interval) { wake.receive() }
         }
     }
 
@@ -826,6 +850,7 @@ private class WorkspaceState(private val handle: Long) {
         downloadedUri = null
         transfer = next
         updateTransferStatus()
+        wake.trySend(Unit)
     }
 
     fun cancelTransfer() {
@@ -856,6 +881,10 @@ private class WorkspaceState(private val handle: Long) {
 
     private fun dimensions() = JSONObject().put("rows", terminalSize.height).put("cols", terminalSize.width)
 
+    private fun terminalPollInterval() =
+        if (SystemClock.elapsedRealtime() - terminalActivityAt < 2_000) TERMINAL_INTERACTIVE_POLL_MS
+        else TERMINAL_IDLE_POLL_MS
+
     private fun updateTerminal() {
         when {
             terminalCloseRequested -> {
@@ -872,7 +901,9 @@ private class WorkspaceState(private val handle: Long) {
                 if (request("terminal_send", JSONObject().put("text", chunk))) terminalInput.delete(0, end)
             }
             terminalSize != appliedSize -> if (request("terminal_resize", dimensions())) appliedSize = terminalSize
-            else -> request("terminal_poll")
+            SystemClock.elapsedRealtime() - terminalPolledAt >= terminalPollInterval() -> {
+                if (request("terminal_poll")) terminalPolledAt = SystemClock.elapsedRealtime()
+            }
         }
     }
 

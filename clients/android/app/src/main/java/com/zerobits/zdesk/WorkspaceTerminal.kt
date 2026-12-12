@@ -308,13 +308,19 @@ private class TerminalViewport(context: Context, private val resize: (IntSize) -
 
     override fun onCreateInputConnection(attrs: EditorInfo): InputConnection? {
         if (!active) return null
-        attrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
-            InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        attrs.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_FULLSCREEN or
+        attrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        attrs.imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        attrs.actionLabel = "Enter"
+        attrs.actionId = EditorInfo.IME_ACTION_GO
         return object : BaseInputConnection(this, true) {
             override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
-                replaceComposition(text.toString(), false)
+                if (text.toString() == "\n") {
+                    composing = ""
+                    type("\r")
+                } else {
+                    replaceComposition(text.toString(), false)
+                }
                 return true
             }
             override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
@@ -335,6 +341,7 @@ private class TerminalViewport(context: Context, private val resize: (IntSize) -
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
                 deleteSurroundingText(beforeLength, afterLength)
             override fun performEditorAction(editorAction: Int): Boolean {
+                if (editorAction != EditorInfo.IME_ACTION_GO && editorAction != EditorInfo.IME_NULL) return false
                 composing = ""
                 type("\r")
                 return true

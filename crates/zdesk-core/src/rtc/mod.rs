@@ -1,6 +1,7 @@
 mod client;
 mod host;
 mod internet;
+mod latency;
 mod lease;
 mod overlay;
 mod video;
@@ -170,9 +171,14 @@ impl Peer {
         settings.set_network_types(vec![network]);
         settings.set_sctp_max_message_size_can_receive(max_record_bytes as u32);
         settings.set_ip_filter(Box::new(move |ip| ip == local_ip));
+        let (disconnected, failed) = if matches!(&transport, PeerTransport::Overlay(_)) {
+            (8, 12)
+        } else {
+            (4, 6)
+        };
         settings.set_ice_timeouts(
-            Some(Duration::from_secs(4)),
-            Some(Duration::from_secs(6)),
+            Some(Duration::from_secs(disconnected)),
+            Some(Duration::from_secs(failed)),
             Some(Duration::from_secs(2)),
         );
         let overlay = match transport {

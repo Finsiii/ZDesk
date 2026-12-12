@@ -99,10 +99,23 @@ pub unsafe extern "C" fn zdesk_details(handle: i64, out: *mut u8, capacity: usiz
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zdesk_workspace_request(handle: i64, request: *const c_char) -> i32 {
+    unsafe { zdesk_workspace_request_for_generation(handle, 0, request) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zdesk_workspace_request_for_generation(
+    handle: i64,
+    generation: u32,
+    request: *const c_char,
+) -> i32 {
     let Ok(request) = (unsafe { nul_str(request) }) else {
         return 0;
     };
-    i32::from(session::get_workspace(handle).is_some_and(|session| session.request(request)))
+    i32::from(
+        session::get_workspace(handle).is_some_and(|session| {
+            session.request((generation != 0).then_some(generation), request)
+        }),
+    )
 }
 
 #[unsafe(no_mangle)]

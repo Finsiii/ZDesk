@@ -324,12 +324,16 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_workspaceRequest(
     mut env: JNIEnv<'_>,
     _: JClass<'_>,
     handle: jlong,
+    generation: jint,
     request: JString<'_>,
 ) -> jboolean {
     let Ok(request) = java_string(&mut env, &request) else {
         return 0;
     };
-    u8::from(session::get_workspace(handle).is_some_and(|session| session.request(&request)))
+    u8::from(
+        session::get_workspace(handle)
+            .is_some_and(|session| session.request(Some(generation as u32), &request)),
+    )
 }
 
 #[unsafe(no_mangle)]

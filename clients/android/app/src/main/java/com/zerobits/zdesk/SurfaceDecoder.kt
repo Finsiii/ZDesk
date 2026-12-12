@@ -10,6 +10,12 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal data class VideoPlayback(
+    val rendered: Long = 0,
+    val fps: Int? = null,
+    val decodeMs: Long? = null,
+)
+
 internal class SurfaceDecoder : AutoCloseable {
     private val executor = Executors.newSingleThreadExecutor { work ->
         Thread(work, "zdesk-decoder")
@@ -21,7 +27,7 @@ internal class SurfaceDecoder : AutoCloseable {
         handle: Long,
         width: Int,
         height: Int,
-        onRendered: (String, Long) -> Unit,
+        onRendered: (String, VideoPlayback) -> Unit,
         onError: (String) -> Unit,
     ) {
         detach()
@@ -80,7 +86,7 @@ internal class SurfaceDecoder : AutoCloseable {
     }
 
     private fun decodeSoftware(surface: Surface, running: AtomicBoolean, handle: Long,
-        width: Int, height: Int, onRendered: (String, Long) -> Unit) {
+        width: Int, height: Int, onRendered: (String, VideoPlayback) -> Unit) {
         val window = NativeCore.openWindow(surface, width, height)
         check(window != 0L) { "Could not open native rendering surface" }
         try {
@@ -88,7 +94,8 @@ internal class SurfaceDecoder : AutoCloseable {
             check(decoder != 0L) { "Could not open OpenH264 decoder" }
             val started = SystemClock.elapsedRealtime()
             var rendered = 0L
-            var lastReport = started
+            val samples = PlaybackSamples(started)
+            var lastOutput = started
             try {
                 while (running.get()) {
                     val result = NativeCore.softwareFrame(handle, decoder, window)
@@ -97,13 +104,11 @@ internal class SurfaceDecoder : AutoCloseable {
                     val now = SystemClock.elapsedRealtime()
                     if (result == 1) {
                         rendered += 1
+                        lastOutput = now
                         if (rendered == 1L) Log.i("ZDesk", "Surface rendering codec=OpenH264 firstOutputMs=${now - started}")
-                        if (rendered == 1L || now - lastReport >= 1_000) {
-                            onRendered("OpenH264", rendered)
-                            lastReport = now
-                        }
                     }
-                    check(now - lastReport < 65_000) { "No H.264 output received" }
+                    samples.sample(now, rendered)?.let { onRendered("OpenH264", it) }
+                    check(now - lastOutput < 65_000) { "No H.264 output received" }
                 }
             } finally {
                 NativeCore.closeSoftwareDecoder(decoder)
@@ -150,12 +155,13 @@ internal class SurfaceDecoder : AutoCloseable {
 
     private fun decode(
         codec: MediaCodec, running: AtomicBoolean, handle: Long,
-        firstFrame: ByteBuffer, firstMetadata: Long, onRendered: (String, Long) -> Unit,
+        firstFrame: ByteBuffer, firstMetadata: Long, onRendered: (String, VideoPlayback) -> Unit,
     ) {
         val info = MediaCodec.BufferInfo()
         val started = SystemClock.elapsedRealtime()
         var rendered = 0L
-        var lastReport = started
+        val samples = PlaybackSamples(started)
+        var decodeMs: Long? = null
         var input = -1
         var firstPending = true
         val watchdog = VideoDecoderWatchdog()
@@ -175,7 +181,7 @@ internal class SurfaceDecoder : AutoCloseable {
                 check(metadata != -2L) { "Encoded frame exceeds decoder input buffer" }
                 if (metadata > 0) {
                     val flags = if (metadata and (1L shl 22) != 0L) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    codec.queueInputBuffer(input, 0, frameSize(metadata), metadata ushr 23, flags)
+                    codec.queueInputBuffer(input, 0, frameSize(metadata), System.nanoTime() / 1_000, flags)
                     input = -1
                     hasWork = true
                 }
@@ -183,25 +189,46 @@ internal class SurfaceDecoder : AutoCloseable {
             var output = codec.dequeueOutputBuffer(info, if (input < 0) 5_000 else 0)
             if (BuildConfig.DEBUG && output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) Log.i("ZDesk", "Decoder output format ${codec.outputFormat}")
             val producedOutput = output >= 0
-            while (output >= 0) {
-                codec.releaseOutputBuffer(output, true)
-                rendered += 1
-                val now = SystemClock.elapsedRealtime()
-                if (rendered == 1L || now - lastReport >= 1_000) {
-                    onRendered(codec.name, rendered)
-                    if (BuildConfig.DEBUG && rendered == 1L) {
-                        Log.i("ZDesk", "Surface rendering codec=${codec.name} firstOutputMs=${now - started}")
-                    }
-                    lastReport = now
+            if (producedOutput) {
+                var newestTimestamp = info.presentationTimeUs
+                while (true) {
+                    val next = codec.dequeueOutputBuffer(info, 0)
+                    if (next < 0) break
+                    codec.releaseOutputBuffer(output, false)
+                    output = next
+                    newestTimestamp = info.presentationTimeUs
                 }
-                output = codec.dequeueOutputBuffer(info, 0)
+                val presentAt = System.nanoTime()
+                decodeMs = ((presentAt / 1_000 - newestTimestamp) / 1_000).coerceAtLeast(0)
+                codec.releaseOutputBuffer(output, presentAt)
+                rendered += 1
+                if (BuildConfig.DEBUG && rendered == 1L) {
+                    Log.i("ZDesk", "Surface rendering codec=${codec.name} firstOutputMs=${SystemClock.elapsedRealtime() - started}")
+                }
             }
-            check(!watchdog.stalled(SystemClock.elapsedRealtime(), hasWork, producedOutput)) {
+            val now = SystemClock.elapsedRealtime()
+            samples.sample(now, rendered, decodeMs)?.let { onRendered(codec.name, it) }
+            check(!watchdog.stalled(now, hasWork, producedOutput)) {
                 "Decoder stopped producing video"
             }
         }
         if (BuildConfig.DEBUG) {
             Log.i("ZDesk", "Surface decoder stopped rendered=$rendered elapsedMs=${SystemClock.elapsedRealtime() - started}")
+        }
+    }
+
+    private class PlaybackSamples(private var reportedAt: Long) {
+        private var reportedFrames = 0L
+
+        fun sample(now: Long, rendered: Long, decodeMs: Long? = null): VideoPlayback? {
+            val interval = now - reportedAt
+            val first = reportedFrames == 0L && rendered > 0
+            if (!first && interval < 1_000) return null
+            val count = rendered - reportedFrames
+            val fps = if (first) null else ((count * 1_000 + interval / 2) / interval).toInt()
+            reportedAt = now
+            reportedFrames = rendered
+            return VideoPlayback(rendered, fps, decodeMs.takeIf { count > 0 })
         }
     }
 }

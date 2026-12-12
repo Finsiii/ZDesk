@@ -202,14 +202,15 @@ void SessionWindow::updateSession() {
         return;
     }
     if (state != QStringLiteral("connected")) return;
+    const auto generation = info.value(QStringLiteral("generation")).toInteger();
     if (workspaceMode_) {
-        if (pages_->currentWidget() != workspace_) {
+        if (pages_->currentWidget() != workspace_ || generation != generation_) {
             workspace_->attach(handle_, info);
             pages_->setCurrentWidget(workspace_);
+            generation_ = generation;
         }
         return;
     }
-    const auto generation = info.value(QStringLiteral("generation")).toInteger();
     if (generation != generation_) {
         if (videoStarted_) video_->stop();
         updateAudio(false);
