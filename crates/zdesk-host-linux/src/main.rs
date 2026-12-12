@@ -158,8 +158,17 @@ struct Serve {
     profile: policy::Profile,
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(Duration::from_secs(3));
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -766,8 +775,15 @@ async fn serve(
     }
     stop.send_replace(true);
     drop(listener);
-    while let Some(result) = tasks.join_next().await {
-        result??;
+    let cleanup = async {
+        while let Some(result) = tasks.join_next().await {
+            result??;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    match timeout(Duration::from_secs(6), cleanup).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!("host shutdown timed out while releasing sessions"),
     }
     Ok(())
 }
