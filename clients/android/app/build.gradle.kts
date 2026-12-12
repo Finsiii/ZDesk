@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val includeTsnet = providers.gradleProperty("zdeskWithTsnet").map { it == "true" }.orElse(false)
+val supportedAbis = setOf("x86_64", "arm64-v8a")
+val targetAbi = providers.gradleProperty("zdeskAbi").orNull
+require(targetAbi == null || targetAbi in supportedAbis) { "Invalid ZDesk Android ABI: $targetAbi" }
+
 android {
     namespace = "com.zerobits.zdesk"
     compileSdk = 36
@@ -15,7 +20,8 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        ndk.abiFilters += setOf("x86_64", "arm64-v8a")
+        ndk.abiFilters += targetAbi?.let(::setOf) ?: supportedAbis
+        buildConfigField("boolean", "ZDESK_TSNET_INCLUDED", includeTsnet.get().toString())
     }
 
     buildFeatures {
@@ -29,6 +35,9 @@ android {
     }
 
     sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("rust/jniLibs"))
+    if (includeTsnet.get()) {
+        sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("tsnet/jniLibs"))
+    }
 }
 
 kotlin { jvmToolchain(17) }
@@ -38,4 +47,5 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ZDesk Dashboard
+Comment=Pair and manage your Linux remote desktop
+Exec=zdesk-dashboard
+TryExec=zdesk-dashboard
+Icon=computer
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=true

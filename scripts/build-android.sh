@@ -8,9 +8,19 @@ ndk="${ZDESK_ANDROID_NDK:-$sdk/ndk/27.0.12077973}"
 toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 : "${CARGO_BUILD_JOBS:=3}"
 export CARGO_BUILD_JOBS
-for entry in "x86_64-linux-android:x86_64" "aarch64-linux-android:arm64-v8a"; do
-    target="${entry%:*}"
-    abi="${entry#*:}"
+gradle_properties=()
+target_abi="${ZDESK_ANDROID_ABI:-}"
+case "$target_abi" in
+    '') ;;
+    arm64-v8a|x86_64) gradle_properties+=("-PzdeskAbi=$target_abi") ;;
+    *) printf 'ZDESK_ANDROID_ABI must be arm64-v8a or x86_64\n' >&2; exit 2 ;;
+esac
+if [[ "${ZDESK_BUILD_TSNET:-0}" == 1 ]]; then
+    gradle_properties+=(-PzdeskWithTsnet=true)
+fi
+for entry in "x86_64-linux-android:x86_64:amd64" "aarch64-linux-android:arm64-v8a:arm64"; do
+    IFS=: read -r target abi go_arch <<< "$entry"
+    if [[ -n "$target_abi" && "$abi" != "$target_abi" ]]; then continue; fi
     compiler="$toolchain/${target}26-clang"
     test -x "$compiler"
     cargo_target="${target^^}"
@@ -23,6 +33,13 @@ for entry in "x86_64-linux-android:x86_64" "aarch64-linux-android:arm64-v8a"; do
         "clients/android/app/build/rust/jniLibs/$abi/libzdesk_client.so"
     install -D "$toolchain/../sysroot/usr/lib/$target/libc++_shared.so" \
         "clients/android/app/build/rust/jniLibs/$abi/libc++_shared.so"
+    if [[ "${ZDESK_BUILD_TSNET:-0}" == 1 ]]; then
+        tsnet_library="$root/target/tsnet/android/$abi/libzdesk_tsnet.so"
+        GOOS=android GOARCH="$go_arch" CC="$compiler" \
+            CGO_LDFLAGS="${CGO_LDFLAGS:+$CGO_LDFLAGS }-Wl,-z,max-page-size=16384" \
+            integrations/tsnet/build.sh "$tsnet_library"
+        install -D "$tsnet_library" "clients/android/app/build/tsnet/jniLibs/$abi/libzdesk_tsnet.so"
+    fi
 done
 cd "$root/clients/android"
-"${ZDESK_GRADLE:-./gradlew}" --no-daemon :app:assembleDebug
+"${ZDESK_GRADLE:-./gradlew}" --no-daemon "${gradle_properties[@]}" :app:assembleDebug

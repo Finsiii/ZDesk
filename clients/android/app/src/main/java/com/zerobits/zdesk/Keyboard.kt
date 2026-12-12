@@ -11,7 +11,7 @@ internal object RemoteKeyboard {
     private const val UNSHIFTED = "1234567890-=[]\\;',./`"
     private const val SHIFTED = "!@#$%^&*()_+{}|:\"<>?~"
 
-    fun sendText(text: String, send: (Int, Int) -> Unit): Boolean {
+    fun sendText(text: String, shiftHeld: Boolean, send: (Int, Int) -> Unit): Boolean {
         var allSupported = true
         for (character in text.take(64)) {
             val shifted = SHIFTED.indexOf(character)
@@ -26,7 +26,7 @@ internal object RemoteKeyboard {
                 allSupported = false
                 continue
             }
-            val shift = shifted >= 0 || character in 'A'..'Z'
+            val shift = !shiftHeld && (shifted >= 0 || character in 'A'..'Z')
             if (shift) send(42, 1)
             send(evdev, 1)
             send(evdev, 0)
@@ -36,6 +36,7 @@ internal object RemoteKeyboard {
     }
 
     fun physical(event: KeyEvent): Int? {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) return null
         if (event.scanCode in 1..247) return event.scanCode
         return when (event.keyCode) {
             in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> letters[event.keyCode - KeyEvent.KEYCODE_A]

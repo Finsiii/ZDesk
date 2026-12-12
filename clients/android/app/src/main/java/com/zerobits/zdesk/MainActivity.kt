@@ -2,18 +2,25 @@ package com.zerobits.zdesk
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
+import android.net.ConnectivityManager
 import android.os.Bundle
+import android.system.ErrnoException
 import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.horizontalScroll
@@ -22,18 +29,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -42,13 +48,10 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -59,15 +62,13 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,49 +78,18 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
-
-private val darkColors = darkColorScheme(
-    primary = Color(0xFF9DB0FF),
-    onPrimary = Color(0xFF142455),
-    primaryContainer = Color(0xFF293459),
-    onPrimaryContainer = Color(0xFFDCE4FF),
-    secondary = Color(0xFFB6C4ED),
-    secondaryContainer = Color(0xFF283149),
-    onSecondaryContainer = Color(0xFFDFE7FF),
-    background = Color(0xFF10121A),
-    surface = Color(0xFF10121A),
-    surfaceContainerLowest = Color(0xFF0E1017),
-    surfaceContainerLow = Color(0xFF171A25),
-    surfaceContainer = Color(0xFF1D2230),
-    surfaceContainerHigh = Color(0xFF232939),
-    surfaceContainerHighest = Color(0xFF2B3245),
-    onSurface = Color(0xFFF3F4FA),
-    onSurfaceVariant = Color(0xFFBEC4D4),
-    outline = Color(0xFF8E96AC),
-    outlineVariant = Color(0xFF373D4E),
-)
-private val lightColors = lightColorScheme(
-    primary = Color(0xFF394FBD),
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFDEE5FF),
-    onPrimaryContainer = Color(0xFF142455),
-    secondary = Color(0xFF4E5C82),
-    secondaryContainer = Color(0xFFE0E7FA),
-    onSecondaryContainer = Color(0xFF202B47),
-    background = Color(0xFFF8F9FD),
-    surface = Color(0xFFF8F9FD),
-    surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFF0F2FB),
-    surfaceContainer = Color(0xFFE8ECF7),
-    surfaceContainerHigh = Color(0xFFE2E6F2),
-    surfaceContainerHighest = Color(0xFFDBE1EF),
-    onSurface = Color(0xFF171B2B),
-    onSurfaceVariant = Color(0xFF4B5368),
-    outline = Color(0xFF717B93),
-    outlineVariant = Color(0xFFC8CEDE),
-)
+import java.io.IOException
 
 private data class ConnectionAttempt(
     val address: String,
@@ -130,6 +100,32 @@ private data class ConnectionAttempt(
 )
 
 private data class LanLinkPrompt(val device: HostDevice?)
+
+private data class SessionProblem(val title: String, val nextStep: String)
+
+private fun sessionProblem(message: String, path: ConnectionPath?): SessionProblem {
+    val reason = message.substringBefore('\n').lowercase()
+    return when {
+        "enrollment" in reason || "node could not start" in reason -> SessionProblem(
+            "Tailscale sign-in needed", "Open Settings → Sign in to Tailscale, then try connecting again.",
+        )
+        listOf("certificate", "unauthorized", "authentication", "permission denied").any { it in reason } -> SessionProblem(
+            "Access was refused", "Check this phone’s access on the laptop. Scan a fresh ZDesk QR if the host removed the device.",
+        )
+        "decoder" in reason || "render video" in reason -> SessionProblem(
+            "The phone couldn’t display video", "Retry the connection. If the screen stays blank, open Connection Doctor to check the decoder.",
+        )
+        "capture" in reason || "pipewire" in reason || "portal" in reason -> SessionProblem(
+            "The laptop couldn’t share its screen", "Check the screen sharing permission and make sure the laptop is unlocked.",
+        )
+        path == ConnectionPath.Tailscale || "tailscale" in reason -> SessionProblem(
+            "The laptop is unreachable", "Check that ZDesk is running on the laptop and both devices are signed in to the same tailnet.",
+        )
+        else -> SessionProblem(
+            "The connection didn’t finish", "Check that the laptop is online and ZDesk is running, then try again.",
+        )
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private var handle by mutableLongStateOf(0)
@@ -150,26 +146,141 @@ class MainActivity : ComponentActivity() {
     private var heldModifiers by mutableStateOf(setOf<Int>())
     private val decoder = SurfaceDecoder()
     private val audio = AudioPlayback()
-    private val identityPath by lazy { File(noBackupFilesDir, "device.identity").absolutePath }
+    private val tailscaleFixture by lazy {
+        BuildConfig.DEBUG && intent.action in setOf(DEBUG_CERTIFICATE, DEBUG_CONNECT, DEBUG_WORKSPACE) &&
+            intent.getBooleanExtra("tailscaleFixture", false)
+    }
+    private val fixtureDirectory by lazy { File(noBackupFilesDir, "zdesk-tsnet-fixture") }
+    private val identityDirectory by lazy { if (tailscaleFixture) fixtureDirectory else noBackupFilesDir }
+    private val identityPath by lazy { File(identityDirectory, "device.identity").absolutePath }
     private val deviceStore by lazy { DeviceStore(getSharedPreferences("devices", MODE_PRIVATE)) }
+    private val tailscaleConfig by lazy { File(identityDirectory, "tailscale.json") }
+    private var tailscaleIncluded by mutableStateOf(BuildConfig.ZDESK_TSNET_INCLUDED)
+    private var tailscaleConfigured by mutableStateOf(false)
+    private var tailscaleImporting by mutableStateOf(false)
+    private var tailscaleSigningIn by mutableStateOf(false)
+    private var tailscaleLoginUrl by mutableStateOf<Uri?>(null)
+    private var pendingTailnetPair by mutableStateOf<String?>(null)
+    private var tailscaleNetworkMonitor: TailscaleNetworkMonitor? = null
     private var devices by mutableStateOf<List<HostDevice>>(emptyList())
     private var pendingDevice: HostDevice? = null
     private var attemptedDevice by mutableStateOf<HostDevice?>(null)
     private var attempt by mutableStateOf<ConnectionAttempt?>(null)
     private var showFailure by mutableStateOf(false)
     private var lanLinkPrompt by mutableStateOf<LanLinkPrompt?>(null)
+    private var pairingInProgress by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (BuildConfig.DEBUG && intent.action == DEBUG_CLEAR_TSNET_FIXTURE) {
+            fixtureDirectory.deleteRecursively()
+            finish()
+            return
+        }
         enableEdgeToEdge()
         if (!BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         devices = deviceStore.load()
+        tailscaleConfigured = tailscaleIncluded && tailscaleConfig.isFile
         val savedAppearance = getPreferences(MODE_PRIVATE).getString("appearance", null)
         appearance = AppAppearance.entries.firstOrNull { it.name == savedAppearance } ?: AppAppearance.Dark
         pointerSensitivity = getPreferences(MODE_PRIVATE).getFloat("pointer_sensitivity", 1.25f)
             .takeIf { it.isFinite() }?.coerceIn(0.5f, 2.5f) ?: 1.25f
         setContent {
+            val activityScope = rememberCoroutineScope()
+            var signInJob by remember { mutableStateOf<Job?>(null) }
+            val startTailscaleSignIn: () -> Unit = {
+                if (canPair() && tailscaleIncluded) {
+                    monitorTailscaleNetwork()
+                    tailscaleSigningIn = true
+                    tailscaleImporting = true
+                    signInJob = activityScope.launch {
+                        val signedIn = try {
+                            signInToTailscale(tailscaleConfig) { uri ->
+                                tailscaleLoginUrl = uri
+                                openTailscaleBrowser(uri)
+                            }
+                        } catch (error: IllegalStateException) {
+                            pendingTailnetPair = null
+                            notice = error.message ?: "Tailscale sign-in could not start."
+                            return@launch
+                        } finally {
+                            tailscaleImporting = false
+                            tailscaleSigningIn = false
+                            tailscaleLoginUrl = null
+                            signInJob = null
+                        }
+                        val pairing = pendingTailnetPair
+                        pendingTailnetPair = null
+                        if (signedIn) {
+                            tailscaleConfigured = true
+                            notice = "Tailscale is ready."
+                            if (pairing != null) {
+                                lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
+                                if (canPair()) {
+                                    pairingInProgress = true
+                                    pairHost(pairing)
+                                }
+                            }
+                        } else {
+                            notice = "Tailscale sign-in did not finish. Try again from Settings."
+                        }
+                    }
+                }
+            }
+            val scanQr = rememberLauncherForActivityResult(ScanContract()) { result ->
+                val value = result.contents ?: return@rememberLauncherForActivityResult
+                if (canPair()) {
+                    pairingInProgress = true
+                    activityScope.launch { pairHost(value) }
+                }
+            }
+            val pairingImage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { source ->
+                if (source != null && canPair()) {
+                    pairingInProgress = true
+                    activityScope.launch {
+                        try {
+                            val value = withContext(Dispatchers.IO) { readPairingImage(contentResolver, source) }
+                            if (value != null) pairHost(value)
+                            else notice = "No QR code found in this image."
+                        } catch (_: PairingImageTooLarge) {
+                            notice = "Choose a QR image up to 8 MiB."
+                        } catch (_: SecurityException) {
+                            notice = "ZDesk could not read the selected image."
+                        } catch (_: IOException) {
+                            notice = "ZDesk could not open the selected image."
+                        } finally {
+                            pairingInProgress = false
+                        }
+                    }
+                }
+            }
+            val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { source ->
+                if (source == null || handle != 0L) {
+                    tailscaleImporting = false
+                } else {
+                    tailscaleImporting = true
+                    activityScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                installTailscaleEnrollment(contentResolver, source, tailscaleConfig)
+                            }
+                            tailscaleConfigured = true
+                            notice = "Tailscale configuration installed."
+                        } catch (_: InvalidTailscaleEnrollment) {
+                            notice = "Select a valid Tailscale enrollment JSON file up to 16 KiB."
+                        } catch (_: SecurityException) {
+                            notice = "ZDesk could not read the selected configuration."
+                        } catch (_: IOException) {
+                            notice = "ZDesk could not import the configuration."
+                        } catch (_: ErrnoException) {
+                            notice = "ZDesk could not store the configuration securely."
+                        } finally {
+                            tailscaleImporting = false
+                        }
+                    }
+                }
+            }
             val dark = when (appearance) {
                 AppAppearance.Dark -> true
                 AppAppearance.Light -> false
@@ -180,7 +291,7 @@ class MainActivity : ComponentActivity() {
                 bars.isAppearanceLightStatusBars = !dark
                 bars.isAppearanceLightNavigationBars = !dark
             }
-            MaterialTheme(colorScheme = if (dark) darkColors else lightColors) {
+            ZDeskTheme(dark) {
                 Surface(Modifier.fillMaxSize()) {
                     val session = handle
                     if (session > 0) {
@@ -202,6 +313,7 @@ class MainActivity : ComponentActivity() {
                         }
                         LaunchedEffect(session) {
                             var previous = ""
+                            var previousAttempt = 0
                             var audioGeneration: Int? = null
                             while (session == handle) {
                                 val next = ConnectionDetails.parse(NativeCore.details(session))
@@ -238,11 +350,13 @@ class MainActivity : ComponentActivity() {
                                 if (BuildConfig.DEBUG && workspaceMode && next.state != previous) {
                                     Log.i("ZDesk", "Workspace state=${next.state} path=${next.connectionType}")
                                 } else if (BuildConfig.DEBUG && !workspaceMode &&
-                                    (next.state != previous || rendered == 0L && next.frames % 30L in 1..8)
+                                    (next.state != previous || next.reconnectAttempt != previousAttempt ||
+                                        rendered == 0L && next.frames % 30L in 1..8)
                                 ) {
-                                    Log.i("ZDesk", "Session state=${next.state} dimensions=${next.width}x${next.height} control=${next.control} path=${next.connectionType} generation=${next.generation} connectMs=${next.connectMs} received=${next.frames} dropped=${next.dropped}")
+                                    Log.i("ZDesk", "Session state=${next.state} dimensions=${next.width}x${next.height} control=${next.control} path=${next.connectionType} generation=${next.generation} connectMs=${next.connectMs} received=${next.frames} dropped=${next.dropped} attempt=${next.reconnectAttempt}")
                                 }
                                 previous = next.state
+                                previousAttempt = next.reconnectAttempt
                                 if (next.state == "failed" || next.state == "closed") {
                                     val recovery = if (next.message.contains("certificate", ignoreCase = true)) {
                                         "Verify the imported certificate and confirm that the device is authorized on the host."
@@ -281,10 +395,83 @@ class MainActivity : ComponentActivity() {
                                 appearance = selected
                                 getPreferences(MODE_PRIVATE).edit().putString("appearance", selected.name).apply()
                             },
+                            scanQr = {
+                                if (canPair()) {
+                                    if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                                        scanQr.launch(ScanOptions()
+                                            .setCaptureActivity(PairingCaptureActivity::class.java)
+                                            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                            .setPrompt("Scan the ZDesk QR code on your Linux host")
+                                            .setBeepEnabled(false)
+                                            .addExtra(Intents.Scan.SCAN_TYPE, Intents.Scan.MIXED_SCAN))
+                                    } else {
+                                        notice = "No camera available. Use Scan QR image in Add device."
+                                    }
+                                }
+                            },
+                            scanQrImage = {
+                                if (canPair()) {
+                                    try {
+                                        pairingImage.launch(arrayOf("image/*"))
+                                    } catch (_: ActivityNotFoundException) {
+                                        notice = "No document picker is available."
+                                    }
+                                }
+                            },
+                            pairingInProgress = pairingInProgress,
                             openLanLink = ::previewLanLink,
+                            tailscale = TailscaleAvailability(tailscaleIncluded, tailscaleConfigured, tailscaleImporting),
+                            signInTailscale = startTailscaleSignIn,
+                            importTailscale = {
+                                if (canPair()) {
+                                    if (tailscaleIncluded && NativeCore.tailscaleBuilt()) {
+                                        tailscaleImporting = true
+                                        try {
+                                            enrollmentPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                                        } catch (_: ActivityNotFoundException) {
+                                            tailscaleImporting = false
+                                            notice = "No document picker is available."
+                                        }
+                                    } else {
+                                        tailscaleIncluded = false
+                                        notice = "Embedded Tailscale is unavailable in this build."
+                                    }
+                                }
+                            },
                         )
                     }
                     diagnosticReport?.let { ConnectionDoctor(it) }
+                    if (tailscaleSigningIn) {
+                        AlertDialog(
+                            onDismissRequest = {},
+                            title = { Text("Tailscale sign-in") },
+                            text = {
+                                Text(if (tailscaleLoginUrl == null) "Preparing secure sign-in…"
+                                    else "Finish sign-in in your browser, then return to ZDesk.")
+                            },
+                            confirmButton = {
+                                tailscaleLoginUrl?.let { uri ->
+                                    TextButton(onClick = { openTailscaleBrowser(uri) }) { Text("Open browser") }
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = {
+                                    pendingTailnetPair = null
+                                    signInJob?.cancel()
+                                }) { Text("Cancel") }
+                            },
+                        )
+                    } else if (pendingTailnetPair != null) {
+                        AlertDialog(
+                            onDismissRequest = { pendingTailnetPair = null },
+                            title = { Text("Connect through Tailscale") },
+                            text = { Text("Sign in to the host’s tailnet. ZDesk will continue pairing after sign-in.") },
+                            confirmButton = { Button(onClick = startTailscaleSignIn) { Text("Sign in") } },
+                            dismissButton = {
+                                TextButton(onClick = { pendingTailnetPair = null }) { Text("Cancel") }
+                            },
+                        )
+                    }
                     lanLinkPrompt?.let { prompt ->
                         LanLinkConfirmation(prompt.device, { lanLinkPrompt = null }) {
                             lanLinkPrompt = null
@@ -299,12 +486,24 @@ class MainActivity : ComponentActivity() {
             val address = intent.getStringExtra("address")
             val certificate = intent.getStringExtra("hostCertificate")
             if (address != null && certificate != null) {
-                connect(address, certificate, workspace = intent.action == DEBUG_WORKSPACE)
+                val path = ConnectionPath.entries.firstOrNull { it.id == intent.getIntExtra("provider", 0) }
+                connect(address, certificate, workspace = intent.action == DEBUG_WORKSPACE, path = path)
             }
         }
         if (BuildConfig.DEBUG && intent.action == DEBUG_CERTIFICATE) {
             getExternalFilesDir(null)?.let { directory ->
-                File(directory, "zdesk-test-device.cert").writeText(NativeCore.publicIdentity(identityPath))
+                if (tailscaleFixture) {
+                    fixtureDirectory.mkdirs()
+                    val source = File(directory, "zdesk-tsnet-fixture.json")
+                    val enrolled = runCatching {
+                        installTailscaleEnrollment(contentResolver, android.net.Uri.fromFile(source), tailscaleConfig)
+                    }.isSuccess
+                    if (enrolled) {
+                        File(directory, "zdesk-tsnet-fixture.cert").writeText(NativeCore.publicIdentity(identityPath))
+                    }
+                } else {
+                    File(directory, "zdesk-test-device.cert").writeText(NativeCore.publicIdentity(identityPath))
+                }
             }
         }
     }
@@ -333,6 +532,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         disconnect()
+        tailscaleNetworkMonitor?.close()
         audio.close()
         decoder.close()
         super.onDestroy()
@@ -363,12 +563,58 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun previewLanLink(value: String) {
-        if (handle == 0L) lanLinkPrompt = LanLinkPrompt(readLanLink(value))
+        if (canPair()) lanLinkPrompt = LanLinkPrompt(readLanLink(value))
+    }
+
+    private fun canPair() = handle == 0L && !pairingInProgress && !tailscaleImporting
+
+    private fun monitorTailscaleNetwork() {
+        if (tailscaleIncluded && tailscaleNetworkMonitor == null) {
+            getSystemService(ConnectivityManager::class.java)?.let { connectivity ->
+                tailscaleNetworkMonitor = TailscaleNetworkMonitor(connectivity)
+            }
+        }
+    }
+
+    private fun openTailscaleBrowser(uri: Uri) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: ActivityNotFoundException) {
+            notice = "Install a browser to complete Tailscale sign-in."
+        }
+    }
+
+    private suspend fun pairHost(value: String) {
+        notice = ""
+        val host = try {
+            val scanned = readPairingLink(value)
+            if (scanned == null) {
+                notice = "Use the pairing QR code shown by your ZDesk host."
+                return
+            }
+            if (scanned.path == ConnectionPath.Tailscale && !tailscaleConfigured) {
+                if (tailscaleIncluded) pendingTailnetPair = value
+                else notice = "Install the ZDesk build with Tailscale support to pair using this QR code."
+                return
+            }
+            if (scanned.path == ConnectionPath.Tailscale) monitorTailscaleNetwork()
+            val error = withContext(Dispatchers.IO) { NativeCore.redeemPairing(identityPath, value) }
+            if (error != null) {
+                notice = error
+                return
+            }
+            scanned
+        } finally {
+            pairingInProgress = false
+        }
+        devices = deviceStore.remember(host.device)
+        openDevice(host.device, null, host.path)
     }
 
     private fun openDevice(device: HostDevice, page: WorkspacePage?, path: ConnectionPath) {
+        if (!canPair()) return
         attemptedDevice = device
-        pendingDevice = device
+        pendingDevice = device.takeUnless { devices.firstOrNull() == it }
         connect(device.address, device.certificate, page != null, path, page)
     }
 
@@ -376,7 +622,7 @@ class MainActivity : ComponentActivity() {
         address: String, certificate: String, workspace: Boolean,
         path: ConnectionPath? = null, page: WorkspacePage? = null,
     ) {
-        if (handle != 0L) return
+        if (handle != 0L || tailscaleImporting) return
         attempt = ConnectionAttempt(address, certificate, workspace, path, page)
         showFailure = false
         try {
@@ -387,6 +633,9 @@ class MainActivity : ComponentActivity() {
             codec = ""
             rendered = 0
             workspaceMode = workspace
+            if (path == ConnectionPath.Tailscale || path == null && isTailnetEndpoint(address)) {
+                monitorTailscaleNetwork()
+            }
             handle = NativeCore.openSelected(identityPath, address.trim(), certificate.trim(), path?.id ?: 0, workspace)
         } catch (error: IllegalArgumentException) {
             pendingDevice = null
@@ -424,6 +673,12 @@ class MainActivity : ComponentActivity() {
         if (session != 0L && !workspaceMode && details.control) NativeCore.input(session, kind, a, b)
     }
 
+    private fun releaseShortcutModifiers() {
+        val keys = heldModifiers
+        heldModifiers = emptySet()
+        for (key in keys) send(KEY, key, 0)
+    }
+
     private fun shareIdentity() {
         try {
             val public = NativeCore.publicIdentity(identityPath)
@@ -437,6 +692,12 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun SessionScreen(session: Long) {
+        DisposableEffect(session) {
+            val keepScreenOn = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            val wasOn = window.attributes.flags and keepScreenOn != 0
+            window.addFlags(keepScreenOn)
+            onDispose { if (!wasOn) window.clearFlags(keepScreenOn) }
+        }
         val description = details
         if (description.state != "connected") {
             SessionWaiting(deviceName, description.state == "reconnecting") { disconnect() }
@@ -445,103 +706,129 @@ class MainActivity : ComponentActivity() {
         val path = when (description.connectionType) {
             "direct" -> "Direct session"
             "relay" -> "TURN relay session"
+            "tailscale" -> description.tailscalePathLabel?.let { "Tailscale · $it" } ?: "Tailscale session"
             else -> "LAN session"
         }
         var trackpad by remember { mutableStateOf(false) }
         var keyboard by remember { mutableStateOf(false) }
+        var imeWasVisible by remember { mutableStateOf(false) }
         var shortcuts by remember { mutableStateOf(false) }
         var controls by remember { mutableStateOf(false) }
+        var gestures by remember { mutableStateOf(false) }
         var volumeDialog by remember { mutableStateOf(false) }
         var pointerDialog by remember { mutableStateOf(false) }
         var surface by remember { mutableStateOf<RemoteSurface?>(null) }
         val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val fullscreen = {
+        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+        BackHandler(enabled = keyboard) { keyboard = false }
+        LaunchedEffect(imeVisible) {
+            if (imeVisible) {
+                imeWasVisible = true
+            } else if (imeWasVisible) {
+                imeWasVisible = false
+                keyboard = false
+            }
+        }
+
+        val toggleFullscreen = {
             controls = false
-            keyboard = false
-            desktopFullscreen = true
+            desktopFullscreen = !desktopFullscreen
         }
         val togglePointer = {
             trackpad = !trackpad
             send(RELEASE)
         }
-        Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-            if (!desktopFullscreen) Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                DeviceIconButton(DeviceGlyph.Arrow, "Disconnect from $deviceName") { disconnect() }
-                Column(Modifier.weight(1f)) {
-                    Text(deviceName, style = MaterialTheme.typography.titleMedium, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
-                    Text(
-                        if (description.control) path else "$path · View only",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    if (description.width > 0 && landscape) {
-                        val size = "${description.width} × ${description.height}"
-                        Text(if (codec.isBlank()) size else "$size · $rendered rendered",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                if (description.control) {
-                    SessionIconButton(SessionGlyph.Keyboard, if (keyboard) "Hide keyboard" else "Show keyboard") {
-                        keyboard = !keyboard
-                    }
-                }
-                SessionIconButton(SessionGlyph.Fullscreen, "Full screen", fullscreen)
-                Box {
+        val keyboardLabel = if (keyboard) "Hide keyboard" else "Show keyboard"
+        val fullscreenLabel = if (desktopFullscreen) "Exit full screen" else "Full screen"
+        val optionsMenu: @Composable (Boolean) -> Unit = { compact ->
+            Box {
+                if (compact) {
+                    SessionIconButton(SessionGlyph.More, "Options") { controls = true }
+                } else {
                     TextButton(onClick = { controls = true }) { Text("Options") }
-                    DropdownMenu(expanded = controls, onDismissRequest = { controls = false }) {
-                        DropdownMenuItem(text = { Text("Full screen") }, onClick = fullscreen)
-                        DropdownMenuItem(
-                            text = { Text("Connection Doctor") },
-                            onClick = {
-                                controls = false
-                                send(RELEASE)
-                                diagnosticReport = description.report(codec, rendered)
-                            },
-                        )
-                        DropdownMenuItem(text = { Text("Reset zoom") }, onClick = {
-                            surface?.resetViewport()
+                }
+                DropdownMenu(expanded = controls, onDismissRequest = { controls = false }) {
+                    DropdownMenuItem(text = { Text(fullscreenLabel) }, onClick = toggleFullscreen)
+                    DropdownMenuItem(text = { Text("Connection Doctor") }, onClick = {
+                        controls = false
+                        send(RELEASE)
+                        diagnosticReport = description.report(codec, rendered)
+                    })
+                    DropdownMenuItem(text = { Text("Reset zoom") }, onClick = {
+                        surface?.resetViewport()
+                        controls = false
+                    })
+                    DropdownMenuItem(text = { Text("Touch gestures") }, onClick = {
+                        controls = false
+                        gestures = true
+                    })
+                    if (description.control) {
+                        DropdownMenuItem(text = { Text(if (trackpad) "Direct touch" else "Trackpad") },
+                            onClick = { togglePointer(); controls = false })
+                        DropdownMenuItem(text = { Text(keyboardLabel) },
+                            onClick = { keyboard = !keyboard; controls = false })
+                        DropdownMenuItem(text = { Text(if (shortcuts) "Hide shortcuts" else "Show shortcuts") },
+                            onClick = { shortcuts = !shortcuts; controls = false })
+                        DropdownMenuItem(text = { Text("Trackpad sensitivity") }, onClick = {
                             controls = false
+                            pointerDialog = true
                         })
-                        if (description.control) {
-                            DropdownMenuItem(text = { Text(if (trackpad) "Direct touch" else "Trackpad") },
-                                onClick = { togglePointer(); controls = false })
-                            DropdownMenuItem(text = { Text(if (keyboard) "Hide keyboard" else "Show keyboard") },
-                                onClick = { keyboard = !keyboard; controls = false })
-                            DropdownMenuItem(text = { Text(if (shortcuts) "Hide shortcuts" else "Show shortcuts") },
-                                onClick = { shortcuts = !shortcuts; controls = false })
-                            DropdownMenuItem(text = { Text("Trackpad sensitivity") }, onClick = {
+                        for ((label, button) in listOf("Right click" to RIGHT, "Middle click" to MIDDLE)) {
+                            DropdownMenuItem(text = { Text(label) }, onClick = {
+                                send(button, 1)
+                                send(button, 0)
                                 controls = false
-                                pointerDialog = true
                             })
-                            for ((label, button) in listOf("Right click" to RIGHT, "Middle click" to MIDDLE)) {
-                                DropdownMenuItem(text = { Text(label) }, onClick = {
-                                    send(button, 1)
-                                    send(button, 0)
-                                    controls = false
-                                })
-                            }
-                        }
-                        if (description.audio && !audioFailed) {
-                            DropdownMenuItem(text = { Text(if (audioMuted) "Unmute audio" else "Mute audio") },
-                                onClick = {
-                                    audioMuted = !audioMuted
-                                    updateAudioGain()
-                                    controls = false
-                                })
-                            DropdownMenuItem(text = { Text("Audio volume") }, onClick = {
-                                controls = false
-                                volumeDialog = true
-                            })
-                        } else if (audioFailed) {
-                            DropdownMenuItem(text = { Text("Audio output unavailable") }, enabled = false, onClick = {})
                         }
                     }
+                    if (description.audio && !audioFailed) {
+                        DropdownMenuItem(text = { Text(if (audioMuted) "Unmute audio" else "Mute audio") },
+                            onClick = {
+                                audioMuted = !audioMuted
+                                updateAudioGain()
+                                controls = false
+                            })
+                        DropdownMenuItem(text = { Text("Audio volume") }, onClick = {
+                            controls = false
+                            volumeDialog = true
+                        })
+                    } else if (audioFailed) {
+                        DropdownMenuItem(text = { Text("Audio output unavailable") }, enabled = false, onClick = {})
+                    }
+                    if (desktopFullscreen) {
+                        DropdownMenuItem(text = { Text("Disconnect") }, onClick = { disconnect() })
+                    }
+                }
+            }
+        }
+        val dimensions = "${description.width} × ${description.height}"
+        val videoStatus = if (codec.isBlank()) dimensions else "$dimensions · $rendered rendered"
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            if (!desktopFullscreen) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { disconnect() }) { Text("Disconnect") }
+                    Column(Modifier.weight(1f)) {
+                        Text(deviceName, style = MaterialTheme.typography.titleSmall, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                        val connectionLabel = if (description.control) path else "$path · View only"
+                        Text(
+                            if (landscape) "$connectionLabel · $videoStatus" else connectionLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (description.control) {
+                        SessionIconButton(SessionGlyph.Keyboard, keyboardLabel) { keyboard = !keyboard }
+                    }
+                    if (!landscape) {
+                        SessionIconButton(SessionGlyph.Fullscreen, fullscreenLabel, toggleFullscreen)
+                    }
+                    optionsMenu(false)
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
@@ -565,6 +852,9 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 },
+                                releaseShortcutModifiers = {
+                                    if (handle == session) releaseShortcutModifiers()
+                                },
                             ).also { surface = it }
                         },
                         update = {
@@ -581,49 +871,55 @@ class MainActivity : ComponentActivity() {
                         Text("Waiting for the host’s desktop", color = Color.White)
                     }
                 }
-            }
-            if (!desktopFullscreen) {
-                if (description.control && (shortcuts || keyboard)) {
-                    ShortcutRow()
-                    if (keyboard) KeyboardField()
+                if (description.control) {
+                    AndroidView(
+                        modifier = Modifier.align(Alignment.TopStart).size(1.dp),
+                        factory = { context ->
+                            RemoteImeView(
+                                context,
+                                sendKey = { code, down -> send(KEY, code, down) },
+                                type = { RemoteKeyboard.sendText(it, 42 in heldModifiers) { code, down -> send(KEY, code, down) } },
+                                unsupported = {
+                                    Toast.makeText(context, "Some characters are unavailable for remote typing", Toast.LENGTH_SHORT).show()
+                                },
+                            )
+                        },
+                        onRelease = { it.showKeyboard(false) },
+                        update = { it.showKeyboard(keyboard) },
+                    )
                 }
-                if (!keyboard || !description.control) {
-                    if (!landscape && description.width > 0) {
-                        val dimensions = "${description.width} × ${description.height}"
-                        Text(
-                            if (codec.isBlank()) dimensions else "$dimensions · $rendered rendered",
-                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                if (desktopFullscreen) {
                     Surface(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
                         shape = MaterialTheme.shapes.large,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.94f),
                     ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (description.control) {
-                                    SessionIconButton(
-                                        SessionGlyph.Pointer,
-                                        if (trackpad) "Switch to direct touch" else "Switch to trackpad",
-                                        togglePointer,
-                                    )
-                                    Text(if (trackpad) "Trackpad" else "Touch", style = MaterialTheme.typography.labelMedium)
-                                }
-                                SessionIconButton(SessionGlyph.Reset, "Reset zoom") { surface?.resetViewport() }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (description.control) {
+                                SessionIconButton(SessionGlyph.Keyboard, keyboardLabel) { keyboard = !keyboard }
                             }
-                            TextButton(onClick = { disconnect() }) { Text("Disconnect") }
+                            optionsMenu(true)
                         }
                     }
                 }
             }
+            if (description.control && shortcuts) ShortcutRow()
+            if (!landscape && !desktopFullscreen && !keyboard && description.width > 0) {
+                Text(
+                    videoStatus,
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+        if (gestures) {
+            AlertDialog(
+                onDismissRequest = { gestures = false },
+                title = { Text("Touch gestures") },
+                text = { Text("Swipe with two fingers to scroll. Pinch to zoom. In Trackpad mode, drag with one finger to move the pointer. Lift all fingers to restart a gesture after adding a third finger.") },
+                confirmButton = { TextButton(onClick = { gestures = false }) { Text("Done") } },
+            )
         }
         if (pointerDialog && description.control) {
             val close = {
@@ -666,6 +962,9 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ConnectionFailure() {
         val dismiss = { showFailure = false }
+        val path = attempt?.path
+        val problem = remember(notice, path) { sessionProblem(notice, path) }
+        var showDetails by remember(notice) { mutableStateOf(false) }
         BackHandler(onBack = dismiss)
         Column(Modifier.fillMaxSize().safeDrawingPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
@@ -677,14 +976,15 @@ class MainActivity : ComponentActivity() {
                 verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                DeviceIcon(DeviceGlyph.Display, Modifier.size(62.dp), MaterialTheme.colorScheme.error)
-                Text("Connection failed", style = MaterialTheme.typography.headlineSmall,
-                    textAlign = TextAlign.Center)
-                Text("Couldn’t connect to $deviceName.", textAlign = TextAlign.Center)
-                Column(Modifier.fillMaxWidth()) {
-                    DiagnosticRow("Reason", notice)
-                    attempt?.path?.let { DiagnosticRow("Connection path", it.label) }
+                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer) {
+                    Box(Modifier.size(54.dp), contentAlignment = Alignment.Center) {
+                        DeviceIcon(DeviceGlyph.Display, Modifier.size(27.dp))
+                    }
                 }
+                Text(problem.title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+                Text(deviceName, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                Text(problem.nextStep, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                 attempt?.let { last ->
                     Button(
                         onClick = {
@@ -697,6 +997,15 @@ class MainActivity : ComponentActivity() {
                 if (lastReport.isNotBlank()) {
                     OutlinedButton(onClick = { diagnosticReport = lastReport }, modifier = Modifier.fillMaxWidth()) {
                         Text("Connection Doctor")
+                    }
+                }
+                if (notice.isNotBlank()) {
+                    TextButton(onClick = { showDetails = !showDetails }) {
+                        Text(if (showDetails) "Hide technical details" else "Technical details")
+                    }
+                    if (showDetails) Column(Modifier.fillMaxWidth()) {
+                        DiagnosticRow("Reason", notice)
+                        path?.let { DiagnosticRow("Connection path", it.label) }
                     }
                 }
             }
@@ -790,32 +1099,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable
-    private fun KeyboardField() {
-        val focus = remember { FocusRequester() }
-        val ime = LocalSoftwareKeyboardController.current
-        var unsupported by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) {
-            focus.requestFocus()
-            ime?.show()
-        }
-        OutlinedTextField(
-            value = "",
-            onValueChange = {
-                if (it.isNotEmpty()) unsupported = !RemoteKeyboard.sendText(it) { code, down -> send(KEY, code, down) }
-            },
-            label = { Text(if (unsupported) "Some characters were skipped" else "Type on the host") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { send(KEY, 28, 1); send(KEY, 28, 0) }),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 8.dp).focusRequester(focus),
-        )
-    }
-
     companion object {
         private const val DEBUG_CONNECT = "com.zerobits.zdesk.DEBUG_CONNECT"
         private const val DEBUG_WORKSPACE = "com.zerobits.zdesk.DEBUG_WORKSPACE"
         private const val DEBUG_CERTIFICATE = "com.zerobits.zdesk.DEBUG_CERTIFICATE"
+        private const val DEBUG_CLEAR_TSNET_FIXTURE = "com.zerobits.zdesk.DEBUG_CLEAR_TSNET_FIXTURE"
         private const val DEBUG_ORIENTATION = "com.zerobits.zdesk.DEBUG_ORIENTATION"
         private const val VIDEO_RECOVERY =
             "Reconnect and try a lower resolution on the host if video still fails."

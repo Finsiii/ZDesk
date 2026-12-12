@@ -1,5 +1,20 @@
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+
 use anyhow::{Result, bail, ensure};
 use serde::Serialize;
+use zdesk_core::{
+    identity::Identity,
+    rtc::{ClientSession, WorkspaceSession},
+};
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use zdesk_core::{
+    identity::decode_certificate,
+    tailscale::{Node, ObservedPath},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Selection {
@@ -9,6 +24,7 @@ pub(crate) enum Selection {
     TailscaleDirect,
     Derp,
     Rendezvous,
+    Tailscale,
 }
 
 impl TryFrom<i32> for Selection {
@@ -21,6 +37,7 @@ impl TryFrom<i32> for Selection {
             2 => Self::TailscaleDirect,
             3 => Self::Derp,
             4 => Self::Rendezvous,
+            5 => Self::Tailscale,
             _ => bail!("Unknown connection path"),
         })
     }
@@ -31,6 +48,7 @@ impl TryFrom<i32> for Selection {
 pub(crate) enum Provider {
     NativeLan,
     Rendezvous,
+    Tailscale,
 }
 
 impl Provider {
@@ -56,7 +74,95 @@ impl Provider {
             Selection::TailscaleDirect | Selection::Derp => {
                 bail!("The selected Tailscale path is unavailable in this build")
             }
+            Selection::Tailscale => {
+                ensure!(
+                    !internet_profile,
+                    "Tailscale requires the host’s public certificate"
+                );
+                Ok(Self::Tailscale)
+            }
         }
+    }
+}
+
+pub(crate) struct Route {
+    address: SocketAddr,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    tailscale: Option<std::sync::Arc<Node>>,
+}
+
+pub(crate) fn config_path(identity: &Path) -> PathBuf {
+    identity.with_file_name("tailscale.json")
+}
+
+impl Route {
+    pub(crate) async fn start(
+        provider: Provider,
+        address: SocketAddr,
+        config: PathBuf,
+    ) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let tailscale = if provider == Provider::Tailscale {
+                ensure!(
+                    zdesk_core::tailscale::is_tailnet_ipv4(address.ip()),
+                    "Enter a Tailscale IPv4 address"
+                );
+                Some(Node::start(config).await?)
+            } else {
+                None
+            };
+            Ok(Self { address, tailscale })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = config;
+            ensure!(
+                provider != Provider::Tailscale,
+                "Embedded Tailscale is unavailable on this platform"
+            );
+            Ok(Self { address })
+        }
+    }
+
+    pub(crate) async fn desktop(
+        &self,
+        identity: &Identity,
+        profile: &str,
+    ) -> Result<ClientSession> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(node) = &self.tailscale {
+            let pinned = decode_certificate(profile)?;
+            let (stream, overlay) = node.open_session(self.address).await?;
+            return ClientSession::connect_overlay(stream, identity, pinned, overlay).await;
+        }
+        ClientSession::connect_profile(self.address, identity, profile).await
+    }
+
+    pub(crate) async fn workspace(
+        &self,
+        identity: &Identity,
+        profile: &str,
+    ) -> Result<WorkspaceSession> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(node) = &self.tailscale {
+            let pinned = decode_certificate(profile)?;
+            let (stream, overlay) = node.open_session(self.address).await?;
+            return WorkspaceSession::connect_overlay(stream, identity, pinned, overlay).await;
+        }
+        WorkspaceSession::connect_profile(self.address, identity, profile).await
+    }
+
+    pub(crate) async fn observed_path(&self) -> Option<&'static str> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(node) = &self.tailscale {
+            return match node.observed_path(self.address.ip()).await? {
+                ObservedPath::Direct => Some("direct"),
+                ObservedPath::Derp => Some("derp"),
+                ObservedPath::PeerRelay => Some("peer_relay"),
+            };
+        }
+        None
     }
 }
 

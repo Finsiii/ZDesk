@@ -83,13 +83,18 @@ fn workspace_paths_reject_escape_symlinks_and_hard_links() -> Result<()> {
     symlink(&fixture.0, root.join("dir-link"))?;
     symlink(fixture.0.join("outside"), root.join("file-link"))?;
     fs::hard_link(fixture.0.join("outside"), root.join("hard-link"))?;
-    let mut files = files::Files::new(Arc::new(files::FileRoot::open(&root)?));
+    let opened = files::FileRoot::open(&root)?;
+    assert_eq!(opened.scope()?, root.canonicalize()?);
+    let mut files = files::Files::new(Arc::new(opened));
 
     let listing = file_request(&mut files, "list", &json!({"path":""}))?;
-    assert_eq!(
-        listing["entries"],
-        json!([{"name":"inside","directory":false,"size":3}])
-    );
+    let entries = listing["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "inside");
+    assert_eq!(entries[0]["directory"], false);
+    assert_eq!(entries[0]["size"], 3);
+    assert!(entries[0]["modified_unix"].as_i64().is_some());
+    assert_eq!(listing["omitted"], 3);
     for path in [
         "../outside",
         "/etc/passwd",
@@ -148,12 +153,36 @@ fn workspace_upload_validates_integrity_and_never_overwrites() -> Result<()> {
 }
 
 #[test]
+fn workspace_terminal_only_accepts_installed_shell_profiles() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut terminal = terminal::Terminal::default();
+    let closed = terminal.handle("terminal_poll", &json!({}))?;
+    let profiles = closed["profiles"].as_array().unwrap();
+    assert!(profiles.contains(&json!("sh")));
+    assert!(profiles.contains(&closed["default_shell"]));
+    assert!(
+        terminal
+            .handle(
+                "terminal_open",
+                &json!({"rows":24,"cols":80,"shell":"/bin/sh"})
+            )
+            .is_err()
+    );
+    let open = terminal.handle("terminal_open", &json!({"rows":24,"cols":80,"shell":"sh"}))?;
+    assert_eq!(open["shell"], "sh");
+    terminal.handle("terminal_close", &json!({}))?;
+    Ok(())
+}
+
+#[test]
 fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<()> {
     if rustix::process::geteuid().is_root() {
         return Ok(());
     }
     let mut terminal = terminal::Terminal::default();
-    terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
+    terminal.handle("terminal_open", &json!({"rows":24,"cols":80,"shell":"sh"}))?;
     terminal.handle("terminal_resize", &json!({"rows":26,"cols":90}))?;
     terminal.handle("terminal_send", &json!({"text":"PS1='ZDeskReady> '\n"}))?;
     wait_for_prompt(&mut terminal, "set PS1")?;
@@ -162,7 +191,21 @@ fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<(
         &json!({"text":"stty size; printf '\\033[31mZDesk %s\\033[0m\\n' '☃'\n"}),
     )?;
     wait_for_view(&mut terminal, "26 90")?;
-    wait_for_view(&mut terminal, "ZDesk ☃")?;
+    let colored = wait_for_view(&mut terminal, "ZDesk ☃")?;
+    let screen = &colored["screen"];
+    assert_eq!(screen["rows"], 26);
+    assert_eq!(screen["cols"], 90);
+    assert!(screen["cursor"].is_array());
+    assert!(
+        screen["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .any(|run| {
+                run[1] == "ZDesk ☃" && run[2].as_u64().is_some_and(|color| color > 0x800000)
+            })
+    );
     terminal.handle(
         "terminal_send",
         &json!({"text":"sh -c 'printf \"hold%s\\n\" ing; exec sleep 20'\n"}),
@@ -209,7 +252,7 @@ fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
         return Ok(());
     }
     let mut terminal = terminal::Terminal::default();
-    terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
+    terminal.handle("terminal_open", &json!({"rows":24,"cols":80,"shell":"sh"}))?;
     terminal.handle(
         "terminal_send",
         &json!({"text":"sleep 20 & printf 'pid=%s\\n' \"$!\"\n"}),
@@ -259,14 +302,14 @@ fn workspace_terminal_closes_before_the_interactive_prompt() -> Result<()> {
     }
     let mut terminal = terminal::Terminal::default();
     for _ in 0..16 {
-        terminal.handle("terminal_open", &json!({"rows":24,"cols":80}))?;
+        terminal.handle("terminal_open", &json!({"rows":24,"cols":80,"shell":"sh"}))?;
         let reply = terminal.handle("terminal_close", &json!({}))?;
         assert_eq!(reply["active"], false);
     }
     Ok(())
 }
 
-fn wait_for_view(terminal: &mut terminal::Terminal, expected: &str) -> Result<()> {
+fn wait_for_view(terminal: &mut terminal::Terminal, expected: &str) -> Result<serde_json::Value> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let view = terminal.handle("terminal_poll", &json!({}))?;
@@ -274,7 +317,7 @@ fn wait_for_view(terminal: &mut terminal::Terminal, expected: &str) -> Result<()
             .as_str()
             .is_some_and(|text| text.contains(expected))
         {
-            return Ok(());
+            return Ok(view);
         }
         if Instant::now() >= deadline {
             return Err(anyhow::anyhow!(

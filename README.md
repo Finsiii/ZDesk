@@ -26,8 +26,12 @@ the automated fixture uses Xvfb, xauth, xterm and xdotool. A host configured for
 Wayland needs the ScreenCast portal and PipeWire. Wayland input additionally
 requires a compositor with the RemoteDesktop portal.
 
-Generate device identities. Exchange and verify only the two public certificates
-with the device owner on a trusted channel.
+To pair Android, run `target/debug/zdesk-host serve --pair control`, then open
+**Scan QR** on the phone. For viewing access, use `--pair view`.
+[Pairing and Tailscale setup](CONNECT.md#pair-android-with-one-qr).
+
+For manual configuration or the Linux test client, generate device identities and
+exchange the public certificates with the device owner on a trusted channel.
 
 ```sh
 umask 077
@@ -73,6 +77,11 @@ rustup target add x86_64-linux-android aarch64-linux-android
 scripts/build-android.sh
 adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 ```
+
+Use `ZDESK_ANDROID_ABI=arm64-v8a scripts/build-android.sh` for a smaller build
+for most physical Android devices. Use `x86_64` for that architecture, or leave
+the variable unset to package both. Add `ZDESK_BUILD_TSNET=1` to include the
+[embedded Tailscale provider](CONNECT.md#embedded-tailscale-setup).
 
 Use **Share my certificate** once to send the Android public certificate to the
 host owner. The host must authorize that certificate for the requested access.
@@ -129,6 +138,29 @@ Run `hyprctl dispatch zdesk-stop` to stop input locally. The plugin is built
 for the exact Hyprland ABI and is loaded explicitly for the current login.
 Normal RemoteDesktop portal control remains available on compatible desktops.
 
+### Remember a monitor on Hyprland
+
+Run this from the laptop's Hyprland desktop to approve a monitor before
+connecting remotely.
+
+```sh
+mkdir -p "$HOME/.config/zdesk"
+./target/debug/zdesk-host authorize-monitor \
+  --token-file "$HOME/.config/zdesk/monitor-permission"
+```
+
+In the local picker, tick **Allow a restore token** before selecting the whole
+monitor. Add `--monitor-permission "$HOME/.config/zdesk/monitor-permission"` to
+the host command alongside `--wayland --hyprland-input`. If the file does not
+exist yet, you can give the same approval during the first authenticated
+controller session. ZDesk saves the portal token privately and rotates it
+after each successful restore.
+
+If Hyprland requests fresh approval after an output or permission change,
+select the monitor locally again. To stop using saved approval, stop the host
+and restart it without `--monitor-permission`. Keep the laptop's authorized
+graphical session active for unattended control.
+
 ## Headless application workspace
 
 `zdesk-headless` launches a Linux application in a fresh Xvfb display with its
@@ -160,13 +192,15 @@ ZDESK_TEST_ENCODER=nvenc scripts/test-linux-lan.sh
 scripts/test-netem.sh
 scripts/test-input-release.sh
 scripts/test-wayland-lan.sh
-ZDESK_TEST_PIPEWIRE_UNLINK=1 scripts/test-wayland-lan.sh
+ZDESK_TEST_PIPEWIRE_UNLINK=2 scripts/test-wayland-lan.sh
 scripts/test-waydroid.sh WAYDROID_ADB_SERIAL HOST_BRIDGE_IP
 ```
 
 The X11 tests use a separate X server and Xauthority file. The Wayland test
-starts a headless Sway and a private PipeWire instance. The optional unlink test
-requires `jq` and the PipeWire command-line tools. The network impairment
+starts a headless Sway and a private PipeWire instance. Set
+`ZDESK_TEST_PIPEWIRE_UNLINK` to 1–3 to verify recovery from repeated link loss
+within one WebRTC session. This requires `jq` and the PipeWire command-line
+tools. The network impairment
 test uses an isolated user and network namespace with configured subordinate IDs.
 The Waydroid test listens on the explicit bridge address and authorizes only the
 installed test app certificate. Run `scripts/benchmark-lan.sh` for

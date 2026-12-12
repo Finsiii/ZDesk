@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+config="${XDG_CONFIG_HOME:-$HOME/.config}/zdesk"
+runtime="${RUNTIME_DIRECTORY:?Start the ZDesk dashboard user service}"
+share="$HOME/ZDesk-Share"
+
+case "${ZDESK_DASHBOARD_SCOPE:-share}" in
+    share) mkdir -m 700 -p -- "$share" ;;
+    system) share=/ ;;
+    *) printf 'Unknown ZDesk file scope\n' >&2; exit 2 ;;
+esac
+case "${ZDESK_DASHBOARD_TRANSPORT:-lan}" in
+    lan) network=() ;;
+    tailnet) network=(--tailscale-config "$config/host-tailscale.json" --pair-tailnet) ;;
+    *) printf 'Unknown ZDesk connection mode\n' >&2; exit 2 ;;
+esac
+
+display=()
+if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]]; then
+    display=(--wayland)
+    input_socket="${XDG_RUNTIME_DIR:-}/hypr/${HYPRLAND_INSTANCE_SIGNATURE:-}/zdesk-input.sock"
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -S "$input_socket" ]]; then
+        display+=(--hyprland-input --monitor-permission "$config/monitor-permission")
+    fi
+fi
+
+export ZDESK_TSNET_LIBRARY="$PWD/libzdesk_tsnet.so"
+exec ./zdesk-host serve "${network[@]}" "${display[@]}" \
+    --pair control --pair-workspace metrics,terminal,files-read --file-root "$share" \
+    --dashboard-socket "$runtime/host.sock"

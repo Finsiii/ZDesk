@@ -1,16 +1,209 @@
-use std::path::Path;
+use std::{path::Path, sync::Mutex, time::Duration};
 
 use jni::{
     JNIEnv,
     objects::{JByteBuffer, JClass, JString},
     sys::{jboolean, jint, jlong, jstring},
 };
-use zdesk_core::{identity::Identity, lan_link::LanLink};
+use zdesk_core::{
+    identity::Identity,
+    lan_link::LanLink,
+    pairing::{self, PairingLink},
+    tailscale::{HostedLogin, HostedLoginStatus},
+};
 
-use crate::{connection::Selection, session, workspace};
+use crate::{
+    connection::{Selection, config_path},
+    session, workspace,
+};
 
 fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> jni::errors::Result<String> {
     Ok(env.get_string(value)?.into())
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_updateTailscaleNetwork(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    interface_name: JString<'_>,
+) {
+    if let Ok(interface_name) = java_string(&mut env, &interface_name) {
+        zdesk_core::tailscale::android_network_changed(&interface_name);
+    }
+}
+
+struct BrowserLogin {
+    generation: jlong,
+    active: Option<HostedLogin>,
+}
+
+static BROWSER_LOGIN: Mutex<BrowserLogin> = Mutex::new(BrowserLogin {
+    generation: 0,
+    active: None,
+});
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_startTailscaleLogin(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    configuration: JString<'_>,
+) -> jlong {
+    let result = (|| -> anyhow::Result<jlong> {
+        let configuration = java_string(&mut env, &configuration)?;
+        let mut login = BROWSER_LOGIN
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Tailscale sign-in unavailable"))?;
+        anyhow::ensure!(login.active.is_none(), "Tailscale sign-in is already open");
+        login.active = Some(HostedLogin::start(
+            Path::new(&configuration),
+            "zdesk-android",
+        )?);
+        login.generation += 1;
+        Ok(login.generation)
+    })();
+    match result {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_pollTailscaleLogin(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    let result = (|| -> anyhow::Result<jstring> {
+        let mut login = BROWSER_LOGIN
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Tailscale sign-in unavailable"))?;
+        anyhow::ensure!(login.generation == handle, "Tailscale sign-in was closed");
+        let status = login
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Tailscale sign-in was closed"))?
+            .poll();
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                drop(login.active.take());
+                return Err(error);
+            }
+        };
+        let status = match status {
+            HostedLoginStatus::Waiting => "waiting".into(),
+            HostedLoginStatus::Ready => "ready".into(),
+            HostedLoginStatus::OpenBrowser(url) => url,
+        };
+        Ok(env.new_string(status)?.into_raw())
+    })();
+    match result {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_cancelTailscaleLogin(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    if let Ok(mut login) = BROWSER_LOGIN.lock()
+        && login.generation == handle
+    {
+        drop(login.active.take());
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_readPairingLink(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    input: JString<'_>,
+) -> jstring {
+    let result = (|| -> anyhow::Result<jstring> {
+        let input = java_string(&mut env, &input)?;
+        let link = PairingLink::parse(input.trim())?;
+        let details = serde_json::json!({
+            "address": link.address.to_string(),
+            "certificate": link.public_certificate(),
+            "provider": if link.is_tailnet() { 5 } else { 1 },
+        });
+        Ok(env.new_string(details.to_string())?.into_raw())
+    })();
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_redeemPairing(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    identity_path: JString<'_>,
+    input: JString<'_>,
+) -> jstring {
+    let result = (|| -> anyhow::Result<()> {
+        let identity_path = java_string(&mut env, &identity_path)?;
+        let identity_path = Path::new(&identity_path);
+        let input = java_string(&mut env, &input)?;
+        let link = PairingLink::parse(input.trim())?;
+        let identity = Identity::load_or_generate(identity_path)?;
+        session::runtime()?.block_on(async {
+            use anyhow::Context;
+
+            let deadline = if link.is_tailnet() { 60 } else { 35 };
+            tokio::time::timeout(Duration::from_secs(deadline), async {
+                if link.is_tailnet() {
+                    let node =
+                        zdesk_core::tailscale::Node::start(config_path(identity_path)).await?;
+                    let socket = node.connect_for_pairing(link.address).await?;
+                    pairing::redeem(&link, &identity, socket).await
+                } else {
+                    let socket = tokio::net::TcpStream::connect(link.address)
+                        .await
+                        .context("Could not reach the host on this local network")?;
+                    pairing::redeem(&link, &identity, socket).await
+                }
+            })
+            .await
+            .context("Pairing timed out. Check the connection and try a new QR.")?
+        })
+    })();
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => match env.new_string(format!("{error:#}")) {
+            Ok(message) => message.into_raw(),
+            Err(_) => {
+                let _ = env.throw_new("java/lang/IllegalStateException", "Pairing failed");
+                std::ptr::null_mut()
+            }
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_tailscaleBuilt(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) -> jboolean {
+    zdesk_core::tailscale::bridge_available().into()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_validateTailscaleEnrollment(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    value: JString<'_>,
+) -> jboolean {
+    java_string(&mut env, &value)
+        .is_ok_and(|value| zdesk_core::tailscale::validate_enrollment(value.as_bytes()).is_ok())
+        .into()
 }
 
 #[unsafe(no_mangle)]

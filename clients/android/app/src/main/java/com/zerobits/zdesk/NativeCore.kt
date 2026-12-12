@@ -8,6 +8,14 @@ internal object NativeCore {
 
     @JvmStatic external fun publicIdentity(path: String): String
     @JvmStatic external fun readLanLink(value: String): String?
+    @JvmStatic external fun readPairingLink(value: String): String?
+    @JvmStatic external fun redeemPairing(identity: String, link: String): String?
+    @JvmStatic external fun tailscaleBuilt(): Boolean
+    @JvmStatic external fun validateTailscaleEnrollment(value: String): Boolean
+    @JvmStatic external fun startTailscaleLogin(configPath: String): Long
+    @JvmStatic external fun pollTailscaleLogin(handle: Long): String
+    @JvmStatic external fun cancelTailscaleLogin(handle: Long)
+    @JvmStatic external fun updateTailscaleNetwork(interfaceName: String)
     @JvmStatic external fun openSelected(identity: String, address: String, pinned: String, selection: Int, workspace: Boolean): Long
     @JvmStatic external fun workspaceRequest(handle: Long, request: String): Boolean
     @JvmStatic external fun workspaceReply(handle: Long): String?

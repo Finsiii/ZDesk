@@ -1,11 +1,15 @@
 mod audio;
+mod dashboard;
+mod enroll;
 mod hyprland_input;
 mod internet;
 mod media;
 mod monitor_permission;
 mod pacing;
+mod pairing;
 mod policy;
 mod portal;
+mod tailscale;
 mod workspace;
 mod x11;
 
@@ -18,6 +22,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use pairing::{Access, Authentication, Invite, WorkspaceCapability};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
@@ -28,6 +33,7 @@ use tracing_subscriber::EnvFilter;
 use zdesk_core::{
     identity::{Identity, decode_certificate},
     lan_link::LanLink,
+    pairing::PairingHost,
     protocol::{HostStats, VideoFormat},
     rtc::{HostSession, Internet, WorkspaceSession, private_address},
     signaling::{SessionGrant, SignalingServer, Trust},
@@ -61,12 +67,23 @@ enum Command {
         #[arg(long)]
         token_file: PathBuf,
     },
+    /// Sign this host in to Tailscale and save a credential-free configuration.
+    TailscaleLogin {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "zdesk-host")]
+        hostname: String,
+        /// Write sign-in events as JSON lines for a local application.
+        #[arg(long)]
+        json: bool,
+    },
     Serve(Box<Serve>),
 }
 
 #[derive(clap::Args)]
 struct Serve {
-    #[arg(long, required_unless_present = "rendezvous")]
+    /// Override the default private LAN interface.
+    #[arg(long)]
     bind: Option<SocketAddr>,
     /// Print a connection link once the LAN listener is ready.
     #[arg(long, requires = "bind")]
@@ -75,8 +92,28 @@ struct Serve {
     rendezvous: Option<SocketAddr>,
     #[arg(long, requires = "rendezvous")]
     internet_profile: Option<PathBuf>,
+    /// Start an embedded Tailscale node using a private enrollment file.
     #[arg(long)]
-    identity: PathBuf,
+    tailscale_config: Option<PathBuf>,
+    #[arg(long, requires = "tailscale_config")]
+    tailscale_port: Option<u16>,
+    #[arg(long)]
+    identity: Option<PathBuf>,
+    /// Show an expiring, single-use QR for a new device.
+    #[arg(long, value_enum)]
+    pair: Option<Access>,
+    /// Explicit workspace capabilities to grant alongside desktop pairing.
+    #[arg(long, requires = "pair", value_enum, value_delimiter = ',')]
+    pair_workspace: Vec<WorkspaceCapability>,
+    /// Use the embedded Tailscale listener in the pairing QR.
+    #[arg(long, requires_all = ["pair", "tailscale_config"])]
+    pair_tailnet: bool,
+    /// Write the invitation to a new owner-only PNG file.
+    #[arg(long, requires = "pair")]
+    pair_image: Option<PathBuf>,
+    /// Manage invitations through an owner-only local dashboard socket.
+    #[arg(long, requires = "pair", conflicts_with = "pair_image")]
+    dashboard_socket: Option<PathBuf>,
     #[arg(long = "viewer")]
     viewers: Vec<PathBuf>,
     #[arg(long = "controller")]
@@ -91,8 +128,9 @@ struct Serve {
     x11_monitor: Option<String>,
     #[arg(long)]
     wayland: bool,
-    #[arg(long, requires_all = ["wayland", "controllers"])]
+    #[arg(long, requires = "wayland")]
     hyprland_input: bool,
+    /// Save the local ScreenCast approval here on first use and restore it on reconnect.
     #[arg(long, requires = "hyprland_input")]
     monitor_permission: Option<PathBuf>,
     #[arg(long, default_value_t = 1280)]
@@ -140,6 +178,13 @@ async fn main() -> Result<()> {
             .context("monitor approval timed out")??;
             tracing::info!("saved portal authorization for the selected monitor");
         }
+        Command::TailscaleLogin {
+            config,
+            hostname,
+            json,
+        } => {
+            enroll::run(&config, &hostname, json).await?;
+        }
         Command::Probe { x11_display } => {
             gstreamer::init()?;
             let x11 = x11_display.as_deref().map(x11::capabilities).transpose()?;
@@ -164,7 +209,14 @@ async fn main() -> Result<()> {
                 show_lan_link,
                 rendezvous,
                 internet_profile,
+                tailscale_config,
+                tailscale_port,
                 identity,
+                pair,
+                pair_workspace,
+                pair_tailnet,
+                pair_image,
+                dashboard_socket,
                 viewers,
                 controllers,
                 workspace,
@@ -185,6 +237,15 @@ async fn main() -> Result<()> {
                 !rustix::process::geteuid().is_root(),
                 "run ZDesk as the desktop user"
             );
+            let bind = match bind {
+                Some(address) => Some(address),
+                None if (rendezvous.is_none() && tailscale_config.is_none())
+                    || (pair.is_some() && !pair_tailnet) =>
+                {
+                    Some(pairing::default_bind()?)
+                }
+                None => None,
+            };
             ensure!(
                 bind.is_none_or(|address| private_address(address.ip())),
                 "bind explicitly to a private interface or loopback"
@@ -194,45 +255,15 @@ async fn main() -> Result<()> {
                 width <= 1920 && height <= 1080,
                 "this H.264 profile supports up to 1920x1080"
             );
-            let input_socket = hyprland_input
-                .then(hyprland_input::socket_path)
-                .transpose()?;
-            if let Some(path) = &monitor_permission {
-                monitor_permission::load(path)?;
-            }
-            let backend = (!viewers.is_empty() || !controllers.is_empty())
-                .then(|| {
-                    Backend::select(
-                        x11_display.clone(),
-                        x11_monitor,
-                        wayland,
-                        !controllers.is_empty(),
-                        input_socket,
-                        monitor_permission,
-                    )
-                })
-                .transpose()?;
-            if matches!(
-                backend,
-                Some(Backend::Wayland {
-                    input_socket: None,
-                    ..
-                })
-            ) && !controllers.is_empty()
-            {
-                match timeout(Duration::from_secs(2), portal::probe()).await {
-                    Ok(capabilities) if capabilities["keyboard_and_pointer_available"] == false => {
-                        tracing::warn!(
-                            "Wayland RemoteDesktop portal does not currently provide keyboard and pointer control; controller sessions need a compatible compositor portal. Run zdesk-host probe for details."
-                        );
-                    }
-                    Err(_) => tracing::warn!(
-                        "Wayland portal capability check timed out; controller sessions need a RemoteDesktop portal with keyboard and pointer support."
-                    ),
-                    _ => {}
-                }
-            }
-            let identity = Identity::load(&identity)?;
+            let managed = identity.is_none();
+            let identity_path = identity.map_or_else(pairing::default_identity_path, Ok)?;
+            let roster = identity_path.with_extension("paired.json");
+            let pairing_enabled = managed || pair.is_some() || roster.try_exists()?;
+            let identity = Arc::new(if managed || pair.is_some() {
+                Identity::load_or_generate(&identity_path)?
+            } else {
+                Identity::load(&identity_path)?
+            });
             let link_certificate = show_lan_link.then(|| identity.public());
             let mut peers = Vec::new();
             for (files, control) in [(viewers, false), (controllers, true)] {
@@ -253,17 +284,93 @@ async fn main() -> Result<()> {
                     });
                 }
             }
+            let invite_access = pairing::workspace_access(&pair_workspace)?;
             let (workspace_peers, file_root) = workspace.load()?;
+            ensure!(
+                !file_root
+                    .as_deref()
+                    .is_some_and(workspace::FileRoot::system)
+                    || !invite_access.files
+                    || invite_access.files_read_only,
+                "System Files requires the files-read pairing capability"
+            );
+            let file_scope = file_root
+                .as_deref()
+                .map(workspace::FileRoot::scope)
+                .transpose()?;
+            ensure!(
+                !invite_access.files || file_scope.is_some(),
+                "pairing for file access requires --file-root"
+            );
             let audio_source = audio.audio_source.map(audio::Source::monitor).transpose()?;
             let audio_listeners = audio
                 .audio_listeners
                 .iter()
                 .map(|file| decode_certificate(&std::fs::read_to_string(file)?))
                 .collect::<Result<Vec<_>>>()?;
-            let server = Arc::new(
-                SignalingServer::with_workspace(&identity, peers, workspace_peers)?
-                    .with_audio_access(audio_listeners)?,
+            let mut has_desktop = !peers.is_empty() || pair.is_some();
+            let mut has_controller = peers.iter().any(|peer| peer.control);
+            let server = if pairing_enabled {
+                let host = PairingHost::new(
+                    identity.clone(),
+                    peers,
+                    workspace_peers,
+                    audio_listeners,
+                    roster,
+                    file_scope.clone(),
+                )?;
+                has_desktop |= host.has_desktop_peer()?;
+                has_controller |= host.has_controller()?;
+                Authentication::Pairing(Arc::new(host))
+            } else {
+                Authentication::Static(Arc::new(
+                    SignalingServer::with_workspace(&identity, peers, workspace_peers)?
+                        .with_audio_access(audio_listeners)?,
+                ))
+            };
+            has_controller |= pair == Some(Access::Control);
+            ensure!(
+                has_controller || !hyprland_input,
+                "enable a controller grant for Hyprland input"
             );
+            let input_socket = hyprland_input
+                .then(hyprland_input::socket_path)
+                .transpose()?;
+            if let Some(path) = &monitor_permission {
+                monitor_permission::load(path)?;
+            }
+            let backend = has_desktop
+                .then(|| {
+                    Backend::select(
+                        x11_display.clone(),
+                        x11_monitor,
+                        wayland,
+                        has_controller,
+                        input_socket,
+                        monitor_permission,
+                    )
+                })
+                .transpose()?;
+            if matches!(
+                backend,
+                Some(Backend::Wayland {
+                    input_socket: None,
+                    ..
+                })
+            ) && has_controller
+            {
+                match timeout(Duration::from_secs(2), portal::probe()).await {
+                    Ok(capabilities) if capabilities["keyboard_and_pointer_available"] == false => {
+                        tracing::warn!(
+                            "Wayland RemoteDesktop portal does not currently provide keyboard and pointer control; controller sessions need a compatible compositor portal. Run zdesk-host probe for details."
+                        );
+                    }
+                    Err(_) => tracing::warn!(
+                        "Wayland portal capability check timed out; controller sessions need a RemoteDesktop portal with keyboard and pointer support."
+                    ),
+                    _ => {}
+                }
+            }
             let internet = rendezvous
                 .zip(internet_profile)
                 .map(|(address, path)| {
@@ -281,6 +388,15 @@ async fn main() -> Result<()> {
                 bind,
                 link_certificate,
                 internet,
+                tailscale_config.map(|path| (path, tailscale_port.unwrap_or(47950))),
+                pair.map(|access| Invite {
+                    access,
+                    workspace: invite_access,
+                    file_scope,
+                    tailnet: pair_tailnet,
+                    image: pair_image,
+                    dashboard_socket,
+                }),
                 server,
                 Sessions {
                     backend,
@@ -364,7 +480,9 @@ async fn serve(
     bind: Option<SocketAddr>,
     link_certificate: Option<String>,
     internet: Option<internet::Registration>,
-    server: Arc<SignalingServer>,
+    tailnet: Option<(PathBuf, u16)>,
+    invite: Option<Invite>,
+    server: Authentication,
     sessions: Sessions,
 ) -> Result<()> {
     let listener = if let Some(bind) = bind {
@@ -382,20 +500,102 @@ async fn serve(
     let session = Arc::new(Semaphore::new(1));
     let (stop, stopped) = watch::channel(false);
     let mut tasks = JoinSet::new();
+    let lan_pairing = invite.as_ref().is_some_and(|invite| !invite.tailnet);
+    let tailnet_pairing = invite.as_ref().is_some_and(|invite| invite.tailnet);
+    let managed_dashboard = invite
+        .as_ref()
+        .is_some_and(|invite| invite.dashboard_socket.is_some());
     if let Some(internet) = internet {
-        tasks.spawn(internet.run(
-            Arc::clone(&server),
+        let registration = internet.run(
+            server.clone(),
             Arc::clone(&session),
             sessions.clone(),
             stopped.clone(),
-        ));
+        );
+        tasks.spawn(async move {
+            registration.await;
+            Ok(())
+        });
     }
+    let tailnet_address = if let Some((path, port)) = tailnet {
+        let node = zdesk_core::tailscale::Node::start(path).await?;
+        let listener = node.listen(port)?;
+        let address = SocketAddr::from((node.address(), port));
+        tracing::info!(%address, "ZDesk Tailscale listener ready");
+        let server = server.clone();
+        let session = Arc::clone(&session);
+        let sessions = sessions.clone();
+        let stopped = stopped.clone();
+        tasks.spawn(async move {
+            let result = tailscale::serve(
+                node,
+                listener,
+                server,
+                tailnet_pairing,
+                session,
+                sessions,
+                stopped,
+            )
+            .await;
+            if managed_dashboard {
+                result?;
+            } else if let Err(error) = result {
+                tracing::warn!(%error, "Tailscale listener stopped");
+            }
+            Ok(())
+        });
+        Some(address)
+    } else {
+        None
+    };
+    let invitation = if let Some(mut invite) = invite {
+        let address = if invite.tailnet {
+            tailnet_address.context("Tailscale pairing requires an active Tailscale listener")?
+        } else {
+            listener
+                .as_ref()
+                .context("LAN pairing requires a LAN listener")?
+                .local_addr()?
+        };
+        if let Some(socket) = invite.dashboard_socket.take() {
+            let Authentication::Pairing(pairs) = &server else {
+                anyhow::bail!("dashboard pairing unavailable");
+            };
+            let dashboard =
+                dashboard::Control::bind(socket, invite, address, pairs.clone(), session.clone())?;
+            tasks.spawn(dashboard.run(stopped.clone()));
+            None
+        } else {
+            invite.show(&server, address)?;
+            Some((invite, address))
+        }
+    } else {
+        None
+    };
+    let mut renew_invite = match &invitation {
+        Some((invite, _)) => invite.renew_from_terminal()?,
+        None => None,
+    };
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             result = tokio::signal::ctrl_c() => { result?; break; }
             _ = terminate.recv() => break,
-            Some(result) = tasks.join_next() => result?,
+            renewed = async {
+                match &mut renew_invite {
+                    Some(receive) => receive.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if renewed.is_none() {
+                    renew_invite = None;
+                } else if let Some((invite, address)) = &invitation
+                    && let Err(error) = invite.show(&server, *address)
+                {
+                    tracing::warn!(%error, "could not create a new pairing QR");
+                }
+            }
+            Some(result) = tasks.join_next() => result??,
             accepted = async {
                 match &listener {
                     Some(listener) => listener.accept().await,
@@ -407,33 +607,37 @@ async fn serve(
                     continue;
                 }
                 let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else { continue };
-                let server = Arc::clone(&server);
+                let server = server.clone();
                 let session = Arc::clone(&session);
                 let sessions = sessions.clone();
                 let mut stopped = stopped.clone();
                 tasks.spawn(async move {
                     let authenticated = tokio::select! {
-                        result = server.accept_session(socket) => result,
-                        _ = stopped.changed() => return,
+                        result = server.accept(socket, lan_pairing) => result,
+                        _ = stopped.changed() => return Ok(()),
                     };
                     drop(handshake);
                     let (tls, grant) = match authenticated {
-                        Ok(value) => value,
+                        Ok(Some(value)) => value,
+                        Ok(None) => {
+                            tracing::info!("a new ZDesk device was paired");
+                            return Ok(());
+                        }
                         Err(error) => {
                             tracing::debug!(%error, "connection rejected");
-                            return;
+                            return Ok(());
                         }
                     };
                     let Ok(_lease) = session.try_acquire_owned() else {
                         tracing::debug!("authorized connection arrived during an active session");
-                        return;
+                        return Ok(());
                     };
                     let result = match grant {
                         SessionGrant::Desktop { control, audio } => {
-                            let Some(backend) = sessions.backend else { return };
+                            let Some(backend) = sessions.backend else { return Ok(()); };
                             let peer = tokio::select! {
                                 result = HostSession::accept_with_audio(tls, sessions.media.format, control, audio) => result,
-                                _ = stopped.changed() => return,
+                                _ = stopped.changed() => return Ok(()),
                             };
                             match peer {
                                 Ok(peer) => stream(peer, backend, sessions.media, control, sessions.audio_source, stopped).await,
@@ -443,7 +647,7 @@ async fn serve(
                         SessionGrant::Workspace { access } => {
                             let peer = tokio::select! {
                                 result = WorkspaceSession::accept(tls, access) => result,
-                                _ = stopped.changed() => return,
+                                _ = stopped.changed() => return Ok(()),
                             };
                             match peer {
                                 Ok(peer) => workspace::serve(peer, sessions.file_root, sessions.clipboard_display, stopped).await,
@@ -454,6 +658,7 @@ async fn serve(
                     if let Err(error) = result {
                         tracing::warn!(%error, "session closed");
                     }
+                    Ok(())
                 });
             }
         }
@@ -461,7 +666,7 @@ async fn serve(
     stop.send_replace(true);
     drop(listener);
     while let Some(result) = tasks.join_next().await {
-        result?;
+        result??;
     }
     Ok(())
 }

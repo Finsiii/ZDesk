@@ -3,8 +3,11 @@ package com.zerobits.zdesk
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
 import android.os.PersistableBundle
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,23 +27,20 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,21 +54,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
 
 internal enum class WorkspacePage(val title: String, val glyph: DeviceGlyph? = null) {
@@ -105,7 +105,7 @@ internal fun WorkspaceScreen(
         ?: WorkspacePage.Metrics.takeIf { it in available } ?: available.firstOrNull()
     var page by remember(handle, firstPage) { mutableStateOf(firstPage) }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-        if (!typing) WorkspaceHeader(deviceName, details.connectionType, page, doctor, disconnect)
+        if (!typing) WorkspaceHeader(deviceName, details, page, doctor, disconnect)
         if (firstPage == null) {
             Text("The host granted no workspace permissions.", Modifier.padding(16.dp))
             return@Column
@@ -116,6 +116,9 @@ internal fun WorkspaceScreen(
         }
         val active = page?.takeIf { it in available } ?: firstPage
         val workspace = remember(handle) { WorkspaceState(handle) }
+        BackHandler(enabled = !typing && (active != firstPage || workspace.transferring)) {
+            if (!workspace.transferring) page = firstPage
+        }
         DisposableEffect(workspace) { onDispose { workspace.close() } }
         val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
         LaunchedEffect(workspace, active) {
@@ -130,7 +133,11 @@ internal fun WorkspaceScreen(
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
             when (active) {
                 WorkspacePage.Metrics -> MetricsPage(workspace.metrics)
-                WorkspacePage.Files -> FilesPage(workspace, pickerActive, Modifier.fillMaxSize())
+                WorkspacePage.Files -> FilesPage(
+                    workspace, details.access.filesReadOnly, pickerActive,
+                    openTerminal = if (details.access.terminal) ({ page = WorkspacePage.Terminal }) else null,
+                    modifier = Modifier.fillMaxSize(),
+                )
                 WorkspacePage.Terminal -> TerminalPage(workspace, typing, Modifier.fillMaxSize())
                 WorkspacePage.Clipboard -> ClipboardPage(workspace, clipboard)
             }
@@ -139,24 +146,41 @@ internal fun WorkspaceScreen(
             Text(workspace.error, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
         }
         if (!typing) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface,
-                windowInsets = WindowInsets(0, 0, 0, 0),
+            WorkspaceTabs(available, active, !workspace.transferring) { page = it }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceTabs(
+    pages: List<WorkspacePage>, active: WorkspacePage, enabled: Boolean, select: (WorkspacePage) -> Unit,
+) {
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Row(
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 10.dp, vertical = 4.dp).selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        for (item in pages) {
+            val selected = item == active
+            val colors = MaterialTheme.colorScheme
+            val tint = if (selected) colors.primary else colors.onSurfaceVariant
+            Surface(
+                modifier = Modifier.weight(1f),
+                shape = MaterialTheme.shapes.medium,
+                color = if (selected) colors.surfaceContainerHigh else colors.surface,
             ) {
-                for (item in available) {
-                    NavigationBarItem(
-                        selected = active == item,
-                        onClick = { page = item },
-                        enabled = !workspace.transferring,
-                        icon = {
-                            val tint = if (active == item) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant
-                            if (item.glyph != null) DeviceIcon(item.glyph, color = tint)
-                            else SessionIcon(SessionGlyph.Clipboard, tint = tint)
-                        },
-                        label = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    )
+                Column(
+                    Modifier.heightIn(min = 48.dp)
+                        .selectable(selected, enabled = enabled, role = Role.Tab, onClick = { select(item) })
+                        .padding(horizontal = 4.dp, vertical = 5.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (item.glyph != null) DeviceIcon(item.glyph, color = tint)
+                    else SessionIcon(SessionGlyph.Clipboard, tint = tint)
+                    Text(item.title, style = MaterialTheme.typography.labelSmall, color = tint,
+                        textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -165,16 +189,18 @@ internal fun WorkspaceScreen(
 
 @Composable
 private fun WorkspaceHeader(
-    name: String, connectionType: String, page: WorkspacePage?, doctor: () -> Unit, disconnect: () -> Unit,
+    name: String, details: ConnectionDetails, page: WorkspacePage?, doctor: () -> Unit, disconnect: () -> Unit,
 ) {
-    val route = when (connectionType) {
+    val route = when (details.connectionType) {
         "lan" -> "LAN · No video"
         "direct" -> "Direct · No video"
         "relay" -> "Relay · No video"
+        "tailscale" -> details.tailscalePathLabel?.let { "Tailscale · $it · No video" } ?: "Tailscale · No video"
         else -> "No video"
     }
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
         DeviceIconButton(DeviceGlyph.Arrow, "Disconnect from $name", disconnect)
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -215,50 +241,34 @@ private fun ClipboardPage(workspace: WorkspaceState, clipboard: ClipboardManager
     }
 }
 
-@Composable
-private fun MetricsPage(sample: JSONObject?) {
-    if (sample == null) {
-        Text("Waiting for a sample")
-        return
-    }
-    val cpu = sample.optDouble("cpu_percent").takeIf { it.isFinite() }
-    val total = sample.optLong("memory_total_kib")
-    val used = total - sample.optLong("memory_available_kib")
-    val uptime = sample.optLong("uptime_seconds")
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        MetricCard("CPU usage", cpu?.let { "${format("%.1f", it)}%" } ?: "Sampling…",
-            cpu?.let { (it / 100).toFloat() })
-        MetricCard("Memory used",
-            "${format("%.2f", used / 1048576.0)} of ${format("%.2f", total / 1048576.0)} GiB",
-            if (total > 0) used.toFloat() / total else null)
-        MetricCard("Uptime", "${uptime / 86400} days, ${uptime / 3600 % 24} hours, ${uptime / 60 % 60} minutes")
-        MetricCard("1-minute load average", format("%.2f", sample.optDouble("load_1")))
-    }
-}
-
-@Composable
-private fun MetricCard(label: String, value: String, fraction: Float? = null) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, style = MaterialTheme.typography.titleMedium)
-            if (fraction != null) LinearProgressIndicator(
-                progress = { fraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-}
-
 private fun format(pattern: String, value: Double) = String.format(Locale.ROOT, pattern, value)
 
-private data class Entry(val name: String, val directory: Boolean, val size: Long)
+private data class Entry(val name: String, val directory: Boolean, val size: Long, val modifiedUnix: Long)
 private data class DownloadChoice(val path: String, val name: String)
+private data class FileError(val description: String, val permissionDenied: Boolean = false)
+
+private fun fileError(data: JSONObject, fallback: String): FileError =
+    if (data.optString("code") == "permission_denied") {
+        FileError("The Linux account running ZDesk needs permission to read this item.", true)
+    } else FileError(data.optString("error", fallback))
+
+private data class FilePreview(
+    val path: String,
+    val name: String,
+    val text: String? = null,
+    val truncated: Boolean = false,
+    val error: FileError? = null,
+)
 private enum class FileAction(val title: String) { Create("New folder"), Rename("Rename"), Delete("Delete") }
 
 @Composable
-private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit, modifier: Modifier) {
+private fun FilesPage(
+    workspace: WorkspaceState,
+    readOnly: Boolean,
+    pickerActive: (Boolean) -> Unit,
+    openTerminal: (() -> Unit)?,
+    modifier: Modifier,
+) {
     val context = LocalContext.current
     var selected by remember(workspace.path, workspace.entries) { mutableStateOf<Entry?>(null) }
     var action by remember { mutableStateOf<FileAction?>(null) }
@@ -266,6 +276,16 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
     var downloadChoice by remember { mutableStateOf<DownloadChoice?>(null) }
     var filtering by remember(workspace.path) { mutableStateOf(false) }
     var query by remember(workspace.path) { mutableStateOf("") }
+    val fileListState = remember(workspace.path) { LazyListState() }
+    BackHandler(
+        enabled = !workspace.transferring && (filtering || selected != null || workspace.path.isNotEmpty()),
+    ) {
+        when {
+            filtering -> { filtering = false; query = "" }
+            selected != null -> selected = null
+            else -> workspace.list(workspace.path.substringBeforeLast('/', ""))
+        }
+    }
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { source ->
         pickerActive(false)
         val parent = uploadParent
@@ -301,16 +321,28 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val inFolder = workspace.path.isNotEmpty()
-                TextButton(enabled = inFolder && !workspace.transferring, onClick = { workspace.list("") }) {
-                    SessionIcon(SessionGlyph.Home)
-                    Text("  Files")
+                if (inFolder) {
+                    TextButton(enabled = !workspace.transferring, onClick = { workspace.list("") }) {
+                        SessionIcon(SessionGlyph.Home)
+                        Text(workspace.rootName, Modifier.padding(start = 6.dp), maxLines = 1)
+                    }
+                } else {
+                    Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SessionIcon(SessionGlyph.Home)
+                        Text(workspace.rootName, Modifier.padding(start = 6.dp), maxLines = 1)
+                    }
                 }
                 for ((index, segment) in segments.withIndex()) {
                     Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    TextButton(
-                        enabled = !workspace.transferring && index < segments.lastIndex,
-                        onClick = { workspace.list(segments.take(index + 1).joinToString("/")) },
-                    ) { Text(segment, maxLines = 1) }
+                    if (index == segments.lastIndex) {
+                        Text(segment, Modifier.padding(horizontal = 12.dp), maxLines = 1,
+                            style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        TextButton(
+                            enabled = !workspace.transferring,
+                            onClick = { workspace.list(segments.take(index + 1).joinToString("/")) },
+                        ) { Text(segment, maxLines = 1) }
+                    }
                 }
             }
             DeviceIconButton(DeviceGlyph.Search, if (filtering) "Close file search" else "Search files") {
@@ -324,12 +356,16 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
             TextButton(enabled = !workspace.transferring && workspace.path.isNotEmpty(), onClick = {
                 workspace.list(workspace.path.substringBeforeLast('/', ""))
             }) { Text("Up") }
-            TextButton(enabled = !workspace.transferring, onClick = { action = FileAction.Create }) { Text("New folder") }
+            if (!readOnly) {
+                TextButton(enabled = !workspace.transferring, onClick = { action = FileAction.Create }) { Text("New folder") }
+            }
             TextButton(enabled = !workspace.transferring, onClick = { workspace.list(workspace.path) }) { Text("Refresh") }
-            TextButton(enabled = !workspace.transferring, onClick = {
-                uploadParent = workspace.path
-                launchPicker { uploadPicker.launch(arrayOf("*/*")) }
-            }) { Text("Upload") }
+            if (!readOnly) {
+                TextButton(enabled = !workspace.transferring, onClick = {
+                    uploadParent = workspace.path
+                    launchPicker { uploadPicker.launch(arrayOf("*/*")) }
+                }) { Text("Upload") }
+            }
         }
     }
     val shortScreen = LocalConfiguration.current.screenHeightDp < 560
@@ -345,6 +381,10 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
                 breadcrumbs(Modifier.fillMaxWidth())
                 actions(Modifier.fillMaxWidth())
             }
+            if (readOnly) {
+                Text("Read-only access", Modifier.padding(horizontal = 10.dp),
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (filtering) {
                 OutlinedTextField(
                     query, { value ->
@@ -359,48 +399,139 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
                 Text("Name", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
                 Text("Size", style = MaterialTheme.typography.labelMedium)
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (workspace.listing) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
             val visible = remember(workspace.entries, query) {
                 workspace.entries.filter { it.name.contains(query.trim(), ignoreCase = true) }
             }
-            LazyColumn(Modifier.weight(1f).semantics { contentDescription = "Files in current folder" }) {
-                items(visible) { entry ->
+            LazyColumn(
+                Modifier.weight(1f).semantics { contentDescription = "Files in current folder" },
+                state = fileListState,
+            ) {
+                if (visible.isEmpty()) {
+                    item {
+                        val title = when {
+                            workspace.listing || !workspace.listed -> "Opening folder…"
+                            workspace.directoryError != null -> "Couldn’t open this folder"
+                            query.isNotBlank() -> "No matching files"
+                            workspace.omitted > 0 -> "No readable items"
+                            else -> "This folder is empty"
+                        }
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            val detail = workspace.directoryError?.description ?: when {
+                                workspace.listing || !workspace.listed -> null
+                                query.isNotBlank() -> "Try a different filename."
+                                workspace.omitted > 0 -> "Some entries are outside the permissions for this share."
+                                workspace.path.isEmpty() -> "This is the host’s ${workspace.rootName} share."
+                                else -> null
+                            }
+                            detail?.let {
+                                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                items(visible, key = { it.name }) { entry ->
                     val active = entry == selected
                     Surface(color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
                         Row(
-                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { selected = entry }.padding(horizontal = 10.dp, vertical = 6.dp),
+                            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .clickable(enabled = !workspace.transferring && !workspace.listing) {
+                                    if (entry.directory) workspace.list(workspace.child(entry.name))
+                                    else workspace.openPreview(entry.name)
+                                }.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             if (entry.directory) DeviceIcon(DeviceGlyph.Folder, color = MaterialTheme.colorScheme.primary)
                             else SessionIcon(SessionGlyph.File, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(entry.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                val subtitle = remember(entry) {
+                                    if (entry.directory) "Folder"
+                                    else entry.modifiedUnix.takeIf { it > 0 }?.let {
+                                        DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it * 1000))
+                                    }
+                                }
+                                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             Text(
                                 if (entry.directory) "—" else fileSize(entry.size),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.End,
                             )
+                            if (!readOnly) {
+                                SessionIconButton(SessionGlyph.More, "Actions for ${entry.name}") { selected = entry }
+                            }
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
+                if (workspace.hasMoreFiles) {
+                    item {
+                        TextButton(onClick = workspace::loadMoreFiles, enabled = !workspace.listing) {
+                            Text("Load more")
+                        }
+                    }
+                }
             }
-            if (workspace.truncated) Text("Showing the first group of items.")
-            if (workspace.listed && workspace.entries.isEmpty() && workspace.error.isEmpty()) Text("This folder is empty.")
-            if (query.isNotBlank() && workspace.entries.isNotEmpty() && visible.isEmpty()) Text("No matching files.")
+            workspace.directoryError?.let { error ->
+                if (visible.isNotEmpty()) Text(error.description, style = MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = workspace::retryFolder) { Text("Try again") }
+                    if (error.permissionDenied && openTerminal != null) {
+                        TextButton(onClick = openTerminal) { Text("Open Terminal") }
+                    }
+                }
+            }
+            if (workspace.truncated || workspace.omitted > 0 && visible.isNotEmpty()) {
+                Text(
+                    if (workspace.truncated) "Only the first group of items is shown."
+                    else "Some entries are outside this share’s permissions.",
+                    Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             val entry = selected
             if (entry != null && !workspace.transferring) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                     if (entry.directory) TextButton(onClick = { workspace.list(workspace.child(entry.name)) }) { Text("Open") }
-                    else TextButton(onClick = {
-                        downloadChoice = DownloadChoice(workspace.child(entry.name), entry.name)
-                        launchPicker { downloadPicker.launch(null) }
-                    }) { Text("Download") }
-                    TextButton(onClick = { action = FileAction.Rename }) { Text("Rename") }
-                    TextButton(onClick = { action = FileAction.Delete }) { Text("Delete") }
+                    else {
+                        TextButton(onClick = { workspace.openPreview(entry.name) }) { Text("Preview") }
+                        TextButton(onClick = {
+                            downloadChoice = DownloadChoice(workspace.child(entry.name), entry.name)
+                            launchPicker { downloadPicker.launch(null) }
+                        }) { Text("Download") }
+                    }
+                    if (!readOnly) {
+                        TextButton(onClick = { action = FileAction.Rename }) { Text("Rename") }
+                        TextButton(onClick = { action = FileAction.Delete }) { Text("Delete") }
+                    }
                 }
             }
             if (workspace.transferStatus.isNotEmpty()) Text(workspace.transferStatus)
+            workspace.downloadedUri?.let { uri ->
+                TextButton(onClick = {
+                    try {
+                        val type = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        workspace.error = "No app can open this file. You can find it in the folder you chose."
+                    } catch (_: SecurityException) {
+                        workspace.error = "Open the file from the folder where you saved it."
+                    }
+                }) { Text("Open downloaded file") }
+            }
             if (workspace.transferring) {
                 LinearProgressIndicator(progress = { workspace.transferProgress }, modifier = Modifier.fillMaxWidth())
                 TextButton(enabled = workspace.transferCancellable, onClick = workspace::cancelTransfer) { Text("Cancel transfer") }
@@ -437,6 +568,43 @@ private fun FilesPage(workspace: WorkspaceState, pickerActive: (Boolean) -> Unit
                     )
                 }
             }
+            workspace.preview?.let { preview ->
+                AlertDialog(
+                    onDismissRequest = workspace::closePreview,
+                    title = { Text(preview.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    text = {
+                        Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            when {
+                                preview.error != null -> Text(preview.error.description)
+                                preview.text == null -> {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    Text("Reading file…")
+                                }
+                                preview.text.isEmpty() -> Text("This file is empty.")
+                                else -> SelectionContainer {
+                                    Text(preview.text, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                            if (preview.truncated) Text("Download the file to read the rest.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    },
+                    dismissButton = {
+                        if (preview.error?.permissionDenied == true && openTerminal != null) {
+                            TextButton(onClick = {
+                                workspace.closePreview()
+                                openTerminal()
+                            }) { Text("Open Terminal") }
+                        } else if (preview.error?.permissionDenied != true) TextButton(onClick = {
+                            downloadChoice = DownloadChoice(preview.path, preview.name)
+                            workspace.closePreview()
+                            launchPicker { downloadPicker.launch(null) }
+                        }) { Text("Download") }
+                    },
+                    confirmButton = { TextButton(onClick = workspace::closePreview) { Text("Close") } },
+                )
+            }
         }
     }
 }
@@ -450,90 +618,32 @@ private fun fileSize(bytes: Long): String = when {
 
 @Composable
 private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: Modifier) {
-    var input by remember(workspace.terminalActive) { mutableStateOf("") }
-    val density = LocalDensity.current
-    val columnPx = with(density) { 8.sp.toPx() }
-    val rowPx = with(density) { 18.sp.toPx() }
-    fun send(suffix: String, clearInput: Boolean = true) {
-        val text = if (suffix == "\r" || suffix == "\t") input + suffix else suffix
-        if (workspace.request("terminal_send", JSONObject().put("text", text)) && clearInput) input = ""
-    }
-    val entry: @Composable (Modifier) -> Unit = { fieldModifier ->
-        OutlinedTextField(
-            input, { input = it.take(512) }, fieldModifier, label = { Text("Terminal input") },
-            singleLine = true, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { send("\r") }),
-        )
-    }
-    val shortcuts: @Composable (Modifier, Boolean) -> Unit = { keysModifier, includeClose ->
-        Row(
-            keysModifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Button(onClick = { send("\r") }) { Text("Send") }
-            for ((label, key) in listOf(
-                "Esc" to "\u001b", "Ctrl+C" to "\u0003", "Tab" to "\t",
-                "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C",
-            )) {
-                OutlinedButton(
-                    onClick = { send(key, clearInput = key != "\u001b") },
-                    enabled = input.isEmpty() || !key.startsWith("\u001b["),
-                    shape = MaterialTheme.shapes.small,
-                ) { Text(label) }
-            }
-            if (includeClose) TextButton(onClick = { workspace.request("terminal_close") }) { Text("Close terminal") }
-        }
-    }
-    val shortScreen = LocalConfiguration.current.screenHeightDp < 560
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val inlineControls = maxWidth >= 650.dp && shortScreen
-        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (!typing && (!workspace.terminalActive || !inlineControls)) {
-                TextButton(onClick = {
-                    if (workspace.terminalActive) workspace.request("terminal_close")
-                    else workspace.openTerminal()
-                }) { Text(if (workspace.terminalActive) "Close terminal" else "Open terminal") }
-            }
-            Box(
-                Modifier.weight(1f).fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest, MaterialTheme.shapes.medium)
-                    .padding(horizontal = 10.dp, vertical = 6.dp).onSizeChanged {
-                        workspace.terminalSize = IntSize((it.width / columnPx).toInt().coerceIn(32, 180),
-                            (it.height / rowPx).toInt().coerceIn(12, 80))
-                    },
-            ) {
-                Text(
-                    workspace.terminalView,
-                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
-                    fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 18.sp, softWrap = false,
-                )
-            }
-            if (workspace.terminalActive) {
-                if (inlineControls) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        entry(Modifier.weight(1f))
-                        if (!typing) shortcuts(Modifier.weight(1.3f), true)
-                    }
-                } else {
-                    if (!typing) shortcuts(Modifier.fillMaxWidth(), false)
-                    entry(Modifier.fillMaxWidth())
-                }
-            }
-        }
-    }
+    WorkspaceTerminal(
+        active = workspace.terminalActive,
+        profiles = workspace.terminalProfiles,
+        defaultShell = workspace.defaultShell,
+        shell = workspace.terminalShell,
+        view = workspace.terminalView,
+        screen = workspace.terminalScreen,
+        typing = typing,
+        open = workspace::openTerminal,
+        close = workspace::closeTerminal,
+        resize = { workspace.terminalSize = it },
+        type = workspace::typeTerminal,
+        modifier = modifier,
+    )
 }
 
 private class WorkspaceState(private val handle: Long) {
-    private data class Pending(val op: String, val path: String)
+    private data class Pending(val op: String, val path: String, val pageCursor: JSONObject?)
+    private data class FolderRequest(val path: String, val after: JSONObject? = null)
     private var pending: Pending? = null
     private var sampledAt = 0L
     private var appliedSize = IntSize.Zero
-    private var deferredTerminalInput: JSONObject? = null
+    private var terminalProfilesLoaded = false
+    private var terminalCloseRequested = false
+    private val terminalInput = StringBuilder()
+    private var terminalActivityAt = 0L
     private var transfer by mutableStateOf<WorkspaceTransfer?>(null)
     private var closed = false
     var metrics by mutableStateOf<JSONObject?>(null)
@@ -544,11 +654,35 @@ private class WorkspaceState(private val handle: Long) {
         private set
     var listed by mutableStateOf(false)
         private set
+    var rootName by mutableStateOf("Files")
+        private set
+    var omitted by mutableStateOf(0)
+        private set
+    var directoryError by mutableStateOf<FileError?>(null)
+        private set
+    private var failedDirectory = FolderRequest("")
+    private var nextDirectory by mutableStateOf<FolderRequest?>(null)
+    private var nextPage by mutableStateOf<JSONObject?>(null)
+    val hasMoreFiles get() = nextPage != null
+    private var listingInFlight by mutableStateOf(false)
+    val listing get() = nextDirectory != null || listingInFlight
+    var preview by mutableStateOf<FilePreview?>(null)
+        private set
+    var downloadedUri by mutableStateOf<Uri?>(null)
+        private set
     var truncated by mutableStateOf(false)
         private set
     var terminalActive by mutableStateOf(false)
         private set
     var terminalView by mutableStateOf("")
+        private set
+    var terminalScreen by mutableStateOf<String?>(null)
+        private set
+    var terminalProfiles by mutableStateOf(emptyList<String>())
+        private set
+    var terminalShell by mutableStateOf("")
+        private set
+    var defaultShell by mutableStateOf("")
         private set
     var terminalSize = IntSize(80, 24)
     var error by mutableStateOf("")
@@ -563,25 +697,84 @@ private class WorkspaceState(private val handle: Long) {
         private set
 
     fun child(name: String) = if (path.isEmpty()) name else "$path/$name"
-    fun list(path: String) = request("list", JSONObject().put("path", path))
+    fun list(path: String) {
+        nextDirectory = FolderRequest(path)
+        directoryError = null
+        closePreview()
+    }
 
-    fun openTerminal() {
-        if (request("terminal_open", dimensions())) appliedSize = terminalSize
+    fun retryFolder() {
+        directoryError = null
+        nextDirectory = failedDirectory
+    }
+
+    fun loadMoreFiles() {
+        val cursor = nextPage ?: return
+        directoryError = null
+        nextDirectory = FolderRequest(path, cursor)
+    }
+
+    fun openPreview(name: String) {
+        preview = FilePreview(child(name), name)
+    }
+
+    fun closePreview() {
+        preview = null
+    }
+
+    private fun updateFiles() {
+        val target = nextDirectory ?: FolderRequest(path).takeUnless { listed }
+        if (target != null) {
+            listingInFlight = request("list", JSONObject().put("path", target.path).put("after", target.after))
+            nextDirectory = null
+            if (!listingInFlight) {
+                failedDirectory = target
+                directoryError = FileError("Check your connection and try opening the folder again.")
+                listed = true
+                error = ""
+            }
+        } else {
+            val document = preview ?: return
+            if (document.text == null && document.error == null &&
+                !request("preview", JSONObject().put("path", document.path))
+            ) {
+                preview = document.copy(error = FileError("Try opening this file again."))
+                error = ""
+            }
+        }
+    }
+
+    fun openTerminal(shell: String) {
+        if (request("terminal_open", dimensions().put("shell", shell))) appliedSize = terminalSize
+    }
+
+    fun closeTerminal() {
+        terminalInput.clear()
+        terminalCloseRequested = true
+        if (pending == null && !transferring) updateTerminal()
+    }
+
+    fun typeTerminal(text: String) {
+        if (!terminalActive || terminalCloseRequested || text.isEmpty()) return
+        if (terminalInput.length + text.length > 4096 ||
+            terminalInput.toString().encodeToByteArray().size + text.encodeToByteArray().size > 4096
+        ) {
+            error = "The terminal is still receiving your input. Try again in a moment."
+            return
+        }
+        terminalInput.append(text)
+        terminalActivityAt = SystemClock.elapsedRealtime()
+        if (pending == null && !transferring) updateTerminal()
     }
 
     fun request(op: String, args: JSONObject = JSONObject()): Boolean {
         if (closed || (transferring && !isTransfer(op))) return false
-        val waiting = pending?.op
-        if (waiting != null) {
-            if (op == "terminal_send" && waiting.startsWith("terminal_") && deferredTerminalInput == null) {
-                deferredTerminalInput = args
-                return true
-            }
+        if (pending != null) {
             if (op != "terminal_poll") error = "A workspace request is in progress. Try again."
             return false
         }
         val accepted = NativeCore.workspaceRequest(handle, args.put("op", op).toString())
-        if (accepted) pending = Pending(op, args.optString("path"))
+        if (accepted) pending = Pending(op, args.optString("path"), args.optJSONObject("after"))
         else error = "Could not send the workspace request."
         return accepted
     }
@@ -607,12 +800,20 @@ private class WorkspaceState(private val handle: Long) {
                         val now = SystemClock.elapsedRealtime()
                         if (now - sampledAt >= 2_000 && request("metrics")) sampledAt = now
                     }
-                    WorkspacePage.Files -> if (!listed) list(path)
-                    WorkspacePage.Terminal -> if (terminalActive) updateTerminal()
+                    WorkspacePage.Files -> updateFiles()
+                    WorkspacePage.Terminal -> updateTerminal()
                     WorkspacePage.Clipboard -> Unit
                 }
             }
-            delay(if (transferring) 12 else if (pending != null) 40 else 160)
+            delay(when {
+                transferring -> 12
+                page == WorkspacePage.Terminal && pending != null -> 16
+                page == WorkspacePage.Terminal && (terminalInput.isNotEmpty() || terminalCloseRequested) -> 12
+                page == WorkspacePage.Terminal && terminalActive ->
+                    if (SystemClock.elapsedRealtime() - terminalActivityAt < 2_000) 75 else 240
+                pending != null -> 40
+                else -> 160
+            })
         }
     }
 
@@ -622,6 +823,7 @@ private class WorkspaceState(private val handle: Long) {
             return
         }
         error = ""
+        downloadedUri = null
         transfer = next
         updateTransferStatus()
     }
@@ -643,6 +845,7 @@ private class WorkspaceState(private val handle: Long) {
         transferCancellable = active.cancellable
         if (active.finished) {
             if (active.uploaded) listed = false
+            downloadedUri = active.downloadedUri
             active.close()
             transfer = null
         }
@@ -654,9 +857,20 @@ private class WorkspaceState(private val handle: Long) {
     private fun dimensions() = JSONObject().put("rows", terminalSize.height).put("cols", terminalSize.width)
 
     private fun updateTerminal() {
-        val queued = deferredTerminalInput
         when {
-            queued != null -> if (request("terminal_send", queued)) deferredTerminalInput = null
+            terminalCloseRequested -> {
+                terminalCloseRequested = false
+                request("terminal_close")
+            }
+            !terminalActive -> if (!terminalProfilesLoaded) request("terminal_poll")
+            terminalInput.isNotEmpty() -> {
+                // UTF-8 uses up to three bytes per UTF-16 unit, with surrogate pairs using four.
+                var end = terminalInput.length.coerceAtMost(680)
+                if (terminalInput[end - 1].isHighSurrogate()) end--
+                if (end == 0) end = 1
+                val chunk = terminalInput.substring(0, end)
+                if (request("terminal_send", JSONObject().put("text", chunk))) terminalInput.delete(0, end)
+            }
             terminalSize != appliedSize -> if (request("terminal_resize", dimensions())) appliedSize = terminalSize
             else -> request("terminal_poll")
         }
@@ -664,10 +878,28 @@ private class WorkspaceState(private val handle: Long) {
 
     private fun reply(request: Pending, data: JSONObject, copyClipboard: (String) -> Unit) {
         val op = request.op
+        if (op == "list") listingInFlight = false
+        if (op == "preview") {
+            val document = preview?.takeIf { it.path == request.path } ?: return
+            preview = if (data.optBoolean("ok")) document.copy(
+                text = data.optString("text"), truncated = data.optBoolean("truncated"),
+            ) else document.copy(error = fileError(data, "Couldn’t read this file."))
+            return
+        }
         if (!data.optBoolean("ok")) {
+            if (op == "list") {
+                listed = true
+                failedDirectory = FolderRequest(request.path, request.pageCursor)
+                directoryError = fileError(data, "Check the host’s shared folder and try again.")
+                return
+            }
             error = data.optString("error", "Workspace request failed.")
-            if (op == "list") listed = true
-            if (op == "terminal_poll" || op == "terminal_resize") terminalActive = false
+            if (op == "terminal_poll" || op == "terminal_resize") {
+                terminalActive = false
+                terminalProfilesLoaded = true
+                terminalScreen = null
+                terminalInput.clear()
+            }
             return
         }
         error = ""
@@ -675,20 +907,36 @@ private class WorkspaceState(private val handle: Long) {
             op == "metrics" -> metrics = data
             op == "list" -> {
                 val items = data.optJSONArray("entries")
-                entries = buildList {
+                val page = buildList {
                     for (index in 0 until (items?.length() ?: 0)) {
                         val item = items?.optJSONObject(index) ?: continue
-                        add(Entry(item.optString("name"), item.optBoolean("directory"), item.optLong("size")))
+                        add(Entry(item.optString("name"), item.optBoolean("directory"), item.optLong("size"),
+                            item.optLong("modified_unix")))
                     }
                 }
+                entries = if (request.pageCursor == null) page else (entries + page).distinctBy(Entry::name)
+                nextPage = data.optJSONObject("next")
                 listed = true
+                directoryError = null
+                rootName = data.optString("root_name", "Files").ifBlank { "Files" }
+                omitted = data.optInt("omitted")
                 truncated = data.optBoolean("truncated")
                 path = request.path
             }
             op.startsWith("terminal_") -> {
+                terminalProfilesLoaded = true
+                data.optJSONArray("profiles")?.let { profiles ->
+                    terminalProfiles = List(profiles.length()) { profiles.optString(it) }.filter { it.isNotBlank() }
+                    defaultShell = data.optString("default_shell")
+                }
                 terminalActive = op != "terminal_close" && data.optBoolean("active")
-                terminalView = if (op == "terminal_close") "" else data.optString("view")
-                if (!terminalActive) deferredTerminalInput = null
+                val view = if (op == "terminal_close") "" else data.optString("view")
+                val screen = data.optJSONObject("screen")?.toString()
+                if (view != terminalView || screen != terminalScreen) terminalActivityAt = SystemClock.elapsedRealtime()
+                terminalView = view
+                terminalShell = data.optString("shell", defaultShell)
+                terminalScreen = screen
+                if (!terminalActive) terminalInput.clear()
             }
             op == "clipboard_read" -> {
                 val text = data.optString("text")

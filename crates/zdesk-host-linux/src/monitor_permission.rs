@@ -1,6 +1,6 @@
 use std::{
     fs::OpenOptions,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -9,12 +9,16 @@ use anyhow::{Context, Result, ensure};
 
 const MAX_TOKEN_LENGTH: usize = 256;
 
-pub fn load(path: &Path) -> Result<String> {
+pub fn load(path: &Path) -> Result<Option<String>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .context("open monitor permission file written by authorize-monitor")?;
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open saved monitor permission"),
+    };
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file()
@@ -27,7 +31,7 @@ pub fn load(path: &Path) -> Result<String> {
         .read_to_string(&mut token)
         .context("read portal monitor permission")?;
     validate(&token)?;
-    Ok(token)
+    Ok(Some(token))
 }
 
 pub fn store(path: &Path, token: &str, replace: bool) -> Result<()> {
@@ -66,15 +70,22 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn missing_token_allows_first_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token = dir.path().join("new-monitor");
+        assert_eq!(load(&token)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn rotates_tokens_and_requires_owner_only_access() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let token = dir.path().join("token");
-        assert!(load(&token).is_err());
         store(&token, "initial-token", false)?;
-        assert_eq!(load(&token)?, "initial-token");
+        assert_eq!(load(&token)?.as_deref(), Some("initial-token"));
         assert!(store(&token, "replacement-token", false).is_err());
         store(&token, "replacement-token", true)?;
-        assert_eq!(load(&token)?, "replacement-token");
+        assert_eq!(load(&token)?.as_deref(), Some("replacement-token"));
         fs::set_permissions(&token, fs::Permissions::from_mode(0o644))?;
         assert!(load(&token).is_err());
         Ok(())
@@ -89,7 +100,7 @@ mod tests {
         std::os::unix::fs::symlink(&token, &symlink)?;
         assert!(load(&symlink).is_err());
         assert!(store(&token, "invalid\n", true).is_err());
-        assert_eq!(load(&token)?, "original-token");
+        assert_eq!(load(&token)?.as_deref(), Some("original-token"));
         Ok(())
     }
 }

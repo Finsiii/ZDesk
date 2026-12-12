@@ -2,6 +2,7 @@ mod client;
 mod host;
 mod internet;
 mod lease;
+mod overlay;
 mod video;
 mod workspace;
 
@@ -31,10 +32,12 @@ use webrtc::{
 };
 
 use crate::protocol::MAX_DATA_BYTES;
+use overlay::OverlayMux;
 
 pub use client::{AudioPacket, ClientSession};
 pub use host::HostSession;
 pub use internet::{ClientProfile, IceOptions, Internet, MAX_PROFILE_BYTES};
+pub use overlay::OverlayTransport;
 pub use video::Frame;
 pub use workspace::{MAX_WORKSPACE_RECORD_BYTES, WorkspaceAccess, WorkspaceSession};
 
@@ -110,10 +113,11 @@ fn sdp_has_opus(description: &RTCSessionDescription, direction: &str) -> Result<
 struct Peer {
     connection: Arc<RTCPeerConnection>,
     state: watch::Receiver<RTCPeerConnectionState>,
+    overlay: Option<OverlayMux>,
 }
 
 impl Peer {
-    async fn new(local_ip: IpAddr, internet: Option<&IceOptions>, audio: bool) -> Result<Self> {
+    async fn new(transport: PeerTransport<'_>, audio: bool) -> Result<Self> {
         let mut media = MediaEngine::default();
         media.register_codec(
             RTCRtpCodecParameters {
@@ -134,13 +138,12 @@ impl Peer {
             )?;
         }
         let registry = register_default_interceptors(Registry::new(), &mut media)?;
-        Self::configure(local_ip, internet, media, registry, MAX_DATA_BYTES).await
+        Self::configure(transport, media, registry, MAX_DATA_BYTES).await
     }
 
-    async fn workspace(local_ip: IpAddr, internet: Option<&IceOptions>) -> Result<Self> {
+    async fn workspace(transport: PeerTransport<'_>) -> Result<Self> {
         Self::configure(
-            local_ip,
-            internet,
+            transport,
             MediaEngine::default(),
             Registry::new(),
             MAX_WORKSPACE_RECORD_BYTES,
@@ -149,12 +152,13 @@ impl Peer {
     }
 
     async fn configure(
-        local_ip: IpAddr,
-        internet: Option<&IceOptions>,
+        transport: PeerTransport<'_>,
         media: MediaEngine,
         registry: Registry,
         max_record_bytes: usize,
     ) -> Result<Self> {
+        let local_ip = transport.local_ip();
+        let internet = transport.policy().internet();
         let mut settings = SettingEngine::default();
         settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         settings.set_include_loopback_candidate(local_ip.is_loopback());
@@ -171,6 +175,10 @@ impl Peer {
             Some(Duration::from_secs(6)),
             Some(Duration::from_secs(2)),
         );
+        let overlay = match transport {
+            PeerTransport::Overlay(overlay) => Some(overlay.configure(&mut settings)?),
+            _ => None,
+        };
         let api = APIBuilder::new()
             .with_media_engine(media)
             .with_setting_engine(settings)
@@ -185,7 +193,15 @@ impl Peer {
             },
             ..Default::default()
         };
-        let peer = Arc::new(api.new_peer_connection(configuration).await?);
+        let peer = match api.new_peer_connection(configuration).await {
+            Ok(peer) => Arc::new(peer),
+            Err(error) => {
+                if let Some(overlay) = overlay {
+                    overlay.close().await;
+                }
+                return Err(error.into());
+            }
+        };
         let (sender, state) = watch::channel(RTCPeerConnectionState::New);
         peer.on_peer_connection_state_change(Box::new(move |next| {
             sender.send_replace(next);
@@ -194,6 +210,7 @@ impl Peer {
         Ok(Self {
             connection: peer,
             state,
+            overlay,
         })
     }
 
@@ -249,10 +266,10 @@ impl Peer {
             .await;
     }
 
-    async fn connection_type(&self, internet: Option<&IceOptions>) -> Result<ConnectionType> {
-        let Some(internet) = internet else {
+    async fn connection_type(&self, policy: CandidatePolicy<'_>) -> Result<ConnectionType> {
+        if let CandidatePolicy::Lan(_) = policy {
             return Ok(ConnectionType::Lan);
-        };
+        }
         let pair = self
             .sctp()
             .transport()
@@ -264,7 +281,18 @@ impl Peer {
             .remote
             .address
             .parse()
-            .context("invalid selected Internet candidate address")?;
+            .context("invalid selected ICE candidate address")?;
+        let internet = match policy {
+            CandidatePolicy::Overlay(address) => {
+                anyhow::ensure!(
+                    remote == address && pair.remote.typ == RTCIceCandidateType::Host,
+                    "selected candidate is outside the authenticated overlay peer"
+                );
+                return Ok(ConnectionType::Tailscale);
+            }
+            CandidatePolicy::Internet(options) => options,
+            CandidatePolicy::Lan(_) => return Ok(ConnectionType::Lan),
+        };
         anyhow::ensure!(
             internet.is_relay(remote, pair.remote.port)
                 || internet.allows_direct(remote, pair.remote.port),
@@ -288,24 +316,60 @@ pub enum ConnectionType {
     Lan,
     Direct,
     Relay,
+    Tailscale,
 }
 
+enum PeerTransport<'a> {
+    Lan {
+        local: IpAddr,
+        remote: IpAddr,
+    },
+    Internet {
+        local: IpAddr,
+        options: &'a IceOptions,
+    },
+    Overlay(OverlayTransport),
+}
+
+impl<'a> PeerTransport<'a> {
+    fn local_ip(&self) -> IpAddr {
+        match self {
+            Self::Lan { local, .. } | Self::Internet { local, .. } => *local,
+            Self::Overlay(overlay) => overlay.local_ip(),
+        }
+    }
+
+    fn policy(&self) -> CandidatePolicy<'a> {
+        match self {
+            Self::Lan { remote, .. } => CandidatePolicy::Lan(*remote),
+            Self::Internet { options, .. } => CandidatePolicy::Internet(options),
+            Self::Overlay(overlay) => CandidatePolicy::Overlay(overlay.remote_ip()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum CandidatePolicy<'a> {
     Lan(IpAddr),
     Internet(&'a IceOptions),
+    Overlay(IpAddr),
 }
 
-impl CandidatePolicy<'_> {
-    fn internet(&self) -> Option<&IceOptions> {
-        match *self {
-            Self::Lan(_) => None,
+impl<'a> CandidatePolicy<'a> {
+    fn internet(self) -> Option<&'a IceOptions> {
+        match self {
+            Self::Lan(_) | Self::Overlay(_) => None,
             Self::Internet(options) => Some(options),
         }
     }
 
+    fn uses_heartbeat(self) -> bool {
+        !matches!(self, Self::Lan(_))
+    }
+
     fn validate(&self, sdp: String) -> Result<String> {
         match self {
-            Self::Lan(address) => {
+            Self::Lan(address) | Self::Overlay(address) => {
                 validate_remote_candidates(&sdp, *address)?;
                 Ok(sdp)
             }
@@ -338,7 +402,7 @@ fn validate_remote_candidates(sdp: &str, address: IpAddr) -> Result<()> {
                 && port != 0
                 && fields.next() == Some("typ")
                 && fields.next() == Some("host"),
-            "ICE candidate does not match the authenticated LAN peer"
+            "ICE candidate does not match the authenticated peer"
         );
     }
     anyhow::ensure!(count != 0, "peer advertised no direct candidate");
@@ -355,10 +419,14 @@ impl Deref for Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         let connection = Arc::clone(&self.connection);
+        let overlay = self.overlay.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Err(error) = connection.close().await {
                     tracing::debug!(%error, "WebRTC shutdown");
+                }
+                if let Some(overlay) = overlay {
+                    overlay.close().await;
                 }
             });
         }

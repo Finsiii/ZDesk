@@ -8,14 +8,14 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use tokio::{
     sync::{mpsc, watch},
-    time::timeout,
+    time::{MissedTickBehavior, interval, timeout},
 };
 use zdesk_core::rtc::{
     ConnectionType, MAX_WORKSPACE_RECORD_BYTES, WorkspaceAccess, WorkspaceSession,
 };
 
 use crate::{
-    connection::{Provider, Selection},
+    connection::{Provider, Route, Selection, config_path},
     session::{self, Handle},
 };
 
@@ -27,6 +27,8 @@ enum State {
         access: WorkspaceAccess,
         connection_type: ConnectionType,
         connect_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tailscale_path: Option<&'static str>,
     },
     Closed,
     Failed {
@@ -54,6 +56,7 @@ pub(crate) fn open(
     profile: &str,
     selection: Selection,
 ) -> Result<i64> {
+    let config = config_path(identity);
     let (identity, address, profile, provider) =
         session::endpoint(identity, address, profile, selection)?;
     let runtime = session::runtime()?;
@@ -71,10 +74,14 @@ pub(crate) fn open(
         let start = Instant::now();
         let result = tokio::select! {
             _ = stopped.changed() => return,
-            result = WorkspaceSession::connect_profile(address, &identity, &profile) => result,
+            result = async {
+                let route = Route::start(provider, address, config).await?;
+                let peer = route.workspace(&identity, &profile).await?;
+                Ok::<_, anyhow::Error>((peer, route))
+            } => result,
         };
-        let mut peer = match result {
-            Ok(peer) => peer,
+        let (mut peer, route) = match result {
+            Ok(value) => value,
             Err(error) => {
                 session.update(State::Failed {
                     message: format!("{error:#}"),
@@ -86,8 +93,12 @@ pub(crate) fn open(
             access: peer.access,
             connection_type: peer.connection_type,
             connect_ms: start.elapsed().as_millis() as u64,
+            tailscale_path: None,
         });
-        let result = session.run(&mut peer, &mut queued, &mut stopped).await;
+        let result = tokio::select! {
+            result = session.run(&mut peer, &mut queued, &mut stopped) => result,
+            result = session.observe_tailscale_path(&route), if provider == Provider::Tailscale => result,
+        };
         session.update(match result {
             Ok(()) => State::Closed,
             Err(error) => State::Failed {
@@ -102,6 +113,23 @@ pub(crate) fn open(
 }
 
 impl Session {
+    async fn observe_tailscale_path(&self, route: &Route) -> Result<()> {
+        let mut samples = interval(Duration::from_secs(3));
+        samples.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            samples.tick().await;
+            let observed = route.observed_path().await;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("workspace diagnostics unavailable"))?;
+            let State::Connected { tailscale_path, .. } = &mut *state else {
+                return Ok(());
+            };
+            *tailscale_path = observed;
+        }
+    }
+
     async fn run(
         &self,
         peer: &mut WorkspaceSession,

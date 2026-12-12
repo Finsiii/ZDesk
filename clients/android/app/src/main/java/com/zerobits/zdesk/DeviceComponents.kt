@@ -1,16 +1,21 @@
 package com.zerobits.zdesk
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.border
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -19,12 +24,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,7 +47,7 @@ internal fun DeviceList(devices: List<HostDevice>, highlightFirst: Boolean, open
         devices.forEachIndexed { index, device ->
             val highlighted = index == 0 && highlightFirst
             DeviceRow(device.title, device.address, DeviceGlyph.Display, highlighted = highlighted) { open(device) }
-            if (!highlighted) DeviceDivider()
+            if (!highlighted && index < devices.lastIndex) DeviceDivider()
         }
     }
 }
@@ -48,8 +55,10 @@ internal fun DeviceList(devices: List<HostDevice>, highlightFirst: Boolean, open
 @Composable
 internal fun SettingsGroup(content: @Composable () -> Unit) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.large,
-    ) { Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) { content() } }
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) { Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) { content() } }
 }
 
 @Composable
@@ -64,30 +73,92 @@ internal fun DeviceRow(
     enabled: Boolean = true,
     action: () -> Unit,
 ) {
-    val shape = if (highlighted) MaterialTheme.shapes.large else RoundedCornerShape(4.dp)
+    val shape = MaterialTheme.shapes.medium
     Surface(
         onClick = action, enabled = enabled, shape = shape,
         color = if (highlighted) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
-        modifier = Modifier.fillMaxWidth().then(if (highlighted) Modifier.border(
-            1.dp, MaterialTheme.colorScheme.outlineVariant, shape,
-        ) else Modifier),
+        border = if (highlighted) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null,
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 11.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val muted = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.55f)
-            DeviceIcon(glyph, color = muted)
+            DeviceIcon(glyph, Modifier.size(21.dp), if (highlighted) MaterialTheme.colorScheme.primary else muted)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium,
                     color = if (enabled) MaterialTheme.colorScheme.onSurface else muted)
                 detail?.let {
                     Text(it, color = muted, style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
-            DeviceIcon(DeviceGlyph.Chevron, Modifier.size(18.dp), muted)
+            if (enabled) DeviceIcon(DeviceGlyph.Chevron, Modifier.size(16.dp), muted)
         }
+    }
+}
+
+@Composable
+internal fun DeviceNavigation(
+    items: List<Pair<String, DeviceGlyph>>,
+    selected: String,
+    rail: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    if (rail) {
+        Row(Modifier.fillMaxHeight()) {
+            Column(
+                Modifier.width(88.dp).fillMaxHeight().background(colors.surfaceContainerLow)
+                    .selectableGroup().padding(horizontal = 6.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+            ) {
+                items.forEachIndexed { index, (label, glyph) ->
+                    DeviceTab(label, glyph, label == selected, Modifier.fillMaxWidth()) { onSelect(index) }
+                }
+            }
+            Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant))
+        }
+    } else {
+        Column(
+            Modifier.fillMaxWidth().background(colors.surfaceContainerLow),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            DeviceDivider()
+            Row(
+                Modifier.widthIn(max = 510.dp).fillMaxWidth().selectableGroup()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items.forEachIndexed { index, (label, glyph) ->
+                    DeviceTab(label, glyph, label == selected, Modifier.weight(1f)) { onSelect(index) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceTab(label: String, glyph: DeviceGlyph, selected: Boolean, modifier: Modifier, open: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val tint = if (selected) colors.primary else colors.onSurfaceVariant
+    Column(
+        modifier.heightIn(min = 56.dp).clip(MaterialTheme.shapes.medium)
+            .selectable(selected = selected, role = Role.Tab, onClick = open)
+            .padding(vertical = 6.dp, horizontal = 3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(
+            Modifier.size(width = 44.dp, height = 26.dp).clip(MaterialTheme.shapes.small)
+                .background(if (selected) colors.primaryContainer else Color.Transparent),
+            contentAlignment = Alignment.Center,
+        ) {
+            DeviceIcon(glyph, Modifier.size(17.dp), tint)
+        }
+        Text(label, color = tint, style = MaterialTheme.typography.labelMedium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

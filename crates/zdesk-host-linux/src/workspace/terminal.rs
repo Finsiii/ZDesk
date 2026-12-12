@@ -3,7 +3,8 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     num::NonZeroU16,
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -17,6 +18,7 @@ use rustix::{
     pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt},
     termios::{Winsize, tcsetwinsize},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 const MAX_INPUT: usize = 2048;
@@ -25,6 +27,10 @@ const OUTPUT_PER_POLL: usize = 32 * 1024;
 const MAX_VIEW_BYTES: usize = 6 * 1024;
 const MAX_ROWS: u64 = 80;
 const MAX_COLS: u64 = 180;
+const MAX_STYLED_RUNS: usize = 320;
+const MAX_STYLED_RESPONSE: usize = 15 * 1024;
+const SHELLS: [&str; 4] = ["fish", "zsh", "bash", "sh"];
+const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 #[derive(Default)]
 pub(super) struct Terminal(Option<Pty>);
@@ -34,7 +40,13 @@ impl Terminal {
         match op {
             "terminal_open" => {
                 ensure!(self.0.is_none(), "The terminal is already open");
-                self.0 = Some(Pty::open(Dimensions::parse(request)?)?);
+                let profiles = ShellProfiles::detect();
+                let requested = match request.get("shell") {
+                    Some(value) => value.as_str().context("Invalid shell profile")?,
+                    None => "default",
+                };
+                let (shell, path) = profiles.select(requested)?;
+                self.0 = Some(Pty::open(Dimensions::parse(request)?, shell, path)?);
             }
             "terminal_resize" => {
                 self.require_open()?.resize(Dimensions::parse(request)?)?;
@@ -48,7 +60,13 @@ impl Terminal {
             _ => bail!("Unknown terminal operation"),
         }
         let Some(pty) = &mut self.0 else {
-            return Ok(json!({"view":"", "active":false, "truncated":false}));
+            let profiles = ShellProfiles::detect();
+            let default_shell = profiles.default;
+            let available: Vec<_> = profiles.programs.iter().map(|(name, _)| *name).collect();
+            return Ok(json!({
+                "view":"", "active":false, "truncated":false,
+                "profiles":available, "default_shell":default_shell
+            }));
         };
         pty.update()?;
         let active = pty.active()?;
@@ -62,6 +80,79 @@ impl Terminal {
     fn require_open(&mut self) -> Result<&mut Pty> {
         self.0.as_mut().context("Open the terminal first")
     }
+}
+
+struct ShellProfiles {
+    default: &'static str,
+    programs: Vec<(&'static str, PathBuf)>,
+}
+
+impl ShellProfiles {
+    fn detect() -> Self {
+        let login = login_shell();
+        let preference = env::var_os("SHELL").map(PathBuf::from).or(login);
+        let installed = fs::read_to_string("/etc/shells").unwrap_or_default();
+        let mut programs = Vec::with_capacity(SHELLS.len());
+        for name in SHELLS {
+            let program = preference
+                .as_ref()
+                .filter(|path| {
+                    path.file_name().is_some_and(|base| base == name)
+                        && installed
+                            .lines()
+                            .any(|entry| Path::new(entry.trim()) == path.as_path())
+                        && executable(path)
+                })
+                .cloned()
+                .or_else(|| {
+                    SYSTEM_PATH
+                        .split(':')
+                        .map(|dir| Path::new(dir).join(name))
+                        .find(|path| executable(path))
+                });
+            if let Some(program) = program {
+                programs.push((name, program));
+            }
+        }
+        let default = preference
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|preferred| programs.iter().find(|(name, _)| preferred == *name))
+            .or_else(|| programs.iter().find(|(name, _)| *name == "sh"))
+            .or(programs.first())
+            .map_or("sh", |(name, _)| *name);
+        Self { default, programs }
+    }
+
+    fn select(&self, requested: &str) -> Result<(&'static str, &Path)> {
+        let name = if requested == "default" {
+            self.default
+        } else {
+            requested
+        };
+        self.programs
+            .iter()
+            .find(|(id, _)| *id == name)
+            .map(|(id, path)| (*id, path.as_path()))
+            .context("The requested shell is unavailable on this host")
+    }
+}
+
+fn login_shell() -> Option<PathBuf> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    let uid = geteuid().as_raw();
+    passwd.lines().find_map(|line| {
+        let columns: Vec<_> = line.splitn(7, ':').collect();
+        (columns.len() == 7 && columns[2].parse::<u32>().ok() == Some(uid))
+            .then(|| PathBuf::from(columns[6]))
+    })
+}
+
+fn executable(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .metadata()
+            .is_ok_and(|entry| entry.is_file() && entry.permissions().mode() & 0o111 != 0)
 }
 
 struct Dimensions {
@@ -100,10 +191,11 @@ struct Pty {
     child: Child,
     parser: vt100::Parser,
     input: Vec<u8>,
+    shell: &'static str,
 }
 
 impl Pty {
-    fn open(size: Dimensions) -> Result<Self> {
+    fn open(size: Dimensions, shell: &'static str, program: &Path) -> Result<Self> {
         ensure!(
             !geteuid().is_root(),
             "Workspace shells require a regular Linux user"
@@ -118,21 +210,28 @@ impl Pty {
         tcsetwinsize(&slave, size.winsize())?;
         fcntl_setfl(&master, fcntl_getfl(&master)? | OFlags::NONBLOCK)?;
 
-        let mut command = Command::new("/bin/sh");
+        let mut command = Command::new(program);
         command
             .arg("-i")
             .env_clear()
-            .env("TERM", "xterm")
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("SHELL", program)
             .env(
                 "LANG",
                 env::var_os("LANG").unwrap_or_else(|| "C.UTF-8".into()),
             )
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("PATH", SYSTEM_PATH)
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
         if let Some(home) = env::var_os("HOME") {
             command.env("HOME", &home).current_dir(home);
+        }
+        for key in ["USER", "LOGNAME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            if let Some(value) = env::var_os(key) {
+                command.env(key, value);
+            }
         }
         // After the fork, stdin is the open PTY slave. The hook invokes only child-safe syscalls.
         unsafe {
@@ -149,6 +248,7 @@ impl Pty {
             child,
             parser: vt100::Parser::new(size.rows, size.cols, 0),
             input: Vec::new(),
+            shell,
         })
     }
 
@@ -219,7 +319,115 @@ impl Pty {
         } else {
             &view
         };
-        json!({"view":view, "active":active, "truncated":truncated})
+        let mut reply =
+            json!({"view":view, "active":active, "truncated":truncated, "shell": self.shell});
+        if let Some(screen) = styled_screen(self.parser.screen()) {
+            reply["screen"] = json!(screen);
+            if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() > MAX_STYLED_RESPONSE)
+                && let Some(fields) = reply.as_object_mut()
+            {
+                fields.remove("screen");
+            }
+        }
+        reply
+    }
+}
+
+#[derive(Serialize)]
+struct StyledScreen {
+    rows: u16,
+    cols: u16,
+    cursor: Option<(u16, u16)>,
+    application_cursor: bool,
+    lines: Vec<Vec<StyledRun>>,
+}
+
+#[derive(Serialize)]
+struct StyledRun(u16, String, Option<u32>, Option<u32>, u8, u16);
+
+fn styled_screen(screen: &vt100::Screen) -> Option<StyledScreen> {
+    let (rows, cols) = screen.size();
+    let rows = rows.get();
+    let cols = cols.get();
+    let mut count = 0;
+    let mut text_bytes = 0;
+    let mut lines = Vec::with_capacity(rows.into());
+    for row in 0..rows {
+        let mut line: Vec<StyledRun> = Vec::new();
+        for col in 0..cols {
+            let cell = screen.cell(row, col)?;
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let fg = rgb(cell.fgcolor());
+            let bg = rgb(cell.bgcolor());
+            let flags = u8::from(cell.bold())
+                | u8::from(cell.italic()) << 1
+                | u8::from(cell.underline()) << 2
+                | u8::from(cell.inverse()) << 3
+                | u8::from(cell.dim()) << 4;
+            if !cell.has_contents() && bg.is_none() && flags & 8 == 0 {
+                continue;
+            }
+            let text = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
+            text_bytes += text.len();
+            if text_bytes > MAX_VIEW_BYTES {
+                return None;
+            }
+            let width = if cell.is_wide() { 2 } else { 1 };
+            if let Some(run) = line.last_mut()
+                && run.0 + run.5 == col
+                && (run.2, run.3, run.4) == (fg, bg, flags)
+                && width == 1
+            {
+                run.1.push_str(text);
+                run.5 += width;
+            } else {
+                count += 1;
+                if count > MAX_STYLED_RUNS {
+                    return None;
+                }
+                line.push(StyledRun(col, text.into(), fg, bg, flags, width));
+            }
+        }
+        lines.push(line);
+    }
+    Some(StyledScreen {
+        rows,
+        cols,
+        cursor: (!screen.hide_cursor()).then(|| screen.cursor_position()),
+        application_cursor: screen.application_cursor(),
+        lines,
+    })
+}
+
+fn rgb(color: vt100::Color) -> Option<u32> {
+    const PALETTE: [u32; 16] = [
+        0x101219, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd7dce2, 0x747b8c,
+        0xff8591, 0xb8e38f, 0xffdb99, 0x86c6ff, 0xe59aff, 0x79d9e3, 0xffffff,
+    ];
+    let pack = |r: u8, g: u8, b: u8| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    match color {
+        vt100::Color::Default => None,
+        vt100::Color::Rgb(r, g, b) => Some(pack(r, g, b)),
+        vt100::Color::Idx(index @ 0..=15) => Some(PALETTE[usize::from(index)]),
+        vt100::Color::Idx(index @ 16..=231) => {
+            let code = index - 16;
+            let component = |channel| if channel == 0 { 0 } else { channel * 40 + 55 };
+            Some(pack(
+                component(code / 36),
+                component(code / 6 % 6),
+                component(code % 6),
+            ))
+        }
+        vt100::Color::Idx(index) => {
+            let gray = 8 + (index - 232) * 10;
+            Some(pack(gray, gray, gray))
+        }
     }
 }
 
@@ -268,4 +476,22 @@ fn belongs_to_session(pid: Pid, session: Pid) -> bool {
     // getsid takes a numeric PID. Session 0 is possible for kernel tasks.
     let observed = unsafe { libc::getsid(pid.as_raw_pid()) };
     observed == session.as_raw_pid()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_poll_offers_a_default_shell_before_opening() -> Result<()> {
+        let reply = Terminal::default().handle("terminal_poll", &json!({"styled":true}))?;
+        assert_eq!(reply["active"], false);
+        assert!(
+            reply["profiles"]
+                .as_array()
+                .unwrap()
+                .contains(&reply["default_shell"])
+        );
+        Ok(())
+    }
 }

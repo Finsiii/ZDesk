@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::{Read, Seek, Write},
     os::fd::{AsRawFd, OwnedFd},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -15,8 +15,8 @@ use ring::{
 };
 use rustix::{
     fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat, fstat, mkdirat,
-        open, openat, openat2, renameat_with, unlinkat,
+        AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, Stat, fstat, fstatfs,
+        mkdirat, open, openat, openat2, renameat_with, unlinkat,
     },
     io::Errno,
 };
@@ -29,9 +29,13 @@ const CHUNK: usize = 8 * 1024;
 const MAX_TRANSFER: u64 = 64 * 1024 * 1024;
 const MAX_LIST_BYTES: usize = 14 * 1024;
 const MAX_LIST_SCAN: usize = 4096;
+const MAX_PREVIEW_BYTES: usize = 6 * 1024;
 const TEMP_PREFIX: &str = ".zdesk-upload-";
 
-pub(crate) struct FileRoot(OwnedFd);
+pub(crate) struct FileRoot {
+    directory: OwnedFd,
+    system: bool,
+}
 
 impl FileRoot {
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -49,20 +53,49 @@ impl FileRoot {
             RESOLVE,
         )
         .context("Workspace paths require Linux openat2 confinement")?;
-        Ok(Self(root))
+        let system = resolve_fd_path(&root)? == Path::new("/");
+        ensure!(
+            !system || !rustix::process::geteuid().is_root(),
+            "System Files must run as a Linux user"
+        );
+        Ok(Self {
+            directory: root,
+            system,
+        })
+    }
+
+    pub(crate) fn scope(&self) -> Result<PathBuf> {
+        resolve_fd_path(&self.directory)
+    }
+
+    pub(crate) fn system(&self) -> bool {
+        self.system
     }
 
     fn directory(&self, path: &str) -> Result<OwnedFd> {
         validate_path(path, true)?;
         let path = if path.is_empty() { "." } else { path };
-        openat2(
-            &self.0,
+        let directory = openat2(
+            &self.directory,
             path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            (if self.system {
+                OFlags::PATH
+            } else {
+                OFlags::RDONLY
+            }) | OFlags::DIRECTORY
+                | OFlags::CLOEXEC,
             Mode::empty(),
-            RESOLVE,
+            if self.system {
+                ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS
+            } else {
+                RESOLVE
+            },
         )
-        .context("Open workspace directory")
+        .context("Open workspace directory")?;
+        if self.system {
+            validate_system_entry(&directory)?;
+        }
+        Ok(directory)
     }
 
     fn parent<'a>(&self, path: &'a str) -> Result<(OwnedFd, &'a str)> {
@@ -70,6 +103,35 @@ impl FileRoot {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         Ok((self.directory(parent)?, name))
     }
+}
+
+fn resolve_fd_path(entry: &OwnedFd) -> Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", entry.as_raw_fd()))
+        .context("Identify the opened workspace path")
+}
+
+fn validate_system_entry(entry: &OwnedFd) -> Result<()> {
+    let path = resolve_fd_path(entry)?;
+    let fs = fstatfs(entry)?.f_type as libc::c_long;
+    ensure!(
+        !["/dev", "/proc", "/sys"]
+            .iter()
+            .any(|root| path.starts_with(root))
+            && ![
+                libc::PROC_SUPER_MAGIC,
+                libc::SYSFS_MAGIC,
+                libc::AUTOFS_SUPER_MAGIC,
+                libc::DEBUGFS_MAGIC,
+                libc::TRACEFS_MAGIC,
+                libc::SECURITYFS_MAGIC,
+                libc::CGROUP_SUPER_MAGIC,
+                libc::CGROUP2_SUPER_MAGIC,
+                libc::BPF_FS_MAGIC,
+            ]
+            .contains(&fs),
+        "Linux kernel and device files are unavailable in Files"
+    );
+    Ok(())
 }
 
 pub(super) struct Files {
@@ -126,8 +188,17 @@ impl Files {
         ensure_open: impl Fn() -> Result<()>,
     ) -> Result<Value> {
         ensure_open()?;
+        ensure!(
+            !self.root.system()
+                || matches!(
+                    op,
+                    "list" | "preview" | "download_start" | "download_chunk" | "cancel_transfer"
+                ),
+            "System Files is read-only"
+        );
         match op {
-            "list" => self.list(required_str(request, "path")?),
+            "list" => self.list(required_str(request, "path")?, &request["after"]),
+            "preview" => self.preview(required_str(request, "path")?),
             "mkdir" => {
                 let (directory, name) = self.root.parent(required_str(request, "path")?)?;
                 ensure_open()?;
@@ -175,38 +246,123 @@ impl Files {
         }
     }
 
-    fn list(&self, path: &str) -> Result<Value> {
+    fn list(&self, path: &str, after: &Value) -> Result<Value> {
         let directory = self.root.directory(path)?;
+        let after = if after.is_null() {
+            None
+        } else {
+            let name = required_str(after, "name")?;
+            ensure!(valid_component(name), "Invalid directory page");
+            Some((
+                !after["directory"]
+                    .as_bool()
+                    .context("Invalid directory page")?,
+                name,
+            ))
+        };
         let mut entries = Vec::new();
-        let mut used = 0;
         let mut truncated = false;
-        for (index, entry) in Dir::read_from(&directory)?.enumerate() {
+        let mut omitted = 0;
+        let readable = openat(
+            &directory,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("Read workspace directory")?;
+        for (index, entry) in Dir::new(readable)?.enumerate() {
             if index >= MAX_LIST_SCAN {
                 truncated = true;
                 break;
             }
             let entry = entry?;
             let Ok(name) = entry.file_name().to_str() else {
+                omitted += 1;
                 continue;
             };
             if !valid_component(name) {
                 continue;
             }
-            let Ok((_, stat)) = inspect(&directory, name) else {
+            let Ok((_, stat)) = inspect_entry(&directory, name, self.root.system) else {
+                omitted += 1;
                 continue;
             };
             let is_directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
-            let decoded = json!({"name":name, "directory":is_directory, "size":stat.st_size});
-            used += serde_json::to_vec(&decoded)?.len() + 1;
+            if after.is_some_and(|previous| (!is_directory, name) <= previous) {
+                continue;
+            }
+            let decoded = json!({
+                "name": name, "directory": is_directory, "size": stat.st_size,
+                "modified_unix": stat.st_mtime
+            });
+            entries.push((!is_directory, name.to_owned(), decoded));
+        }
+        entries.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut values = Vec::new();
+        let mut used = 0;
+        let mut has_more = false;
+        for (_, _, entry) in entries {
+            used += serde_json::to_vec(&entry)?.len() + 1;
             if used > MAX_LIST_BYTES {
-                truncated = true;
+                has_more = true;
                 break;
             }
-            entries.push((name.to_owned(), decoded));
+            values.push(entry);
         }
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let values: Vec<_> = entries.into_iter().map(|(_, entry)| entry).collect();
-        Ok(json!({"entries":values, "truncated":truncated}))
+        let next = values
+            .last()
+            .filter(|_| has_more)
+            .map(|entry| json!({"name": entry["name"], "directory": entry["directory"]}));
+        let scope = self.root.scope().ok();
+        let root_name = if self.root.system {
+            "/"
+        } else {
+            scope
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .filter(|name| valid_component(name))
+                .unwrap_or("Shared files")
+        };
+        Ok(json!({
+            "entries": values,
+            "next": next,
+            "truncated": truncated || has_more,
+            "root_name": root_name,
+            "omitted": omitted
+        }))
+    }
+
+    fn preview(&self, path: &str) -> Result<Value> {
+        let (directory, name) = self.root.parent(path)?;
+        let (entry, stat) = inspect_entry(&directory, name, self.root.system)?;
+        ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+            "Select a regular file"
+        );
+        let file = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))
+            .context("Read workspace file")?;
+        let mut bytes = Vec::new();
+        file.take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+        bytes.truncate(MAX_PREVIEW_BYTES);
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(error) if truncated && error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()])?
+            }
+            Err(_) => {
+                bail!("Preview is available for UTF-8 text files. Download this file to open it.")
+            }
+        };
+        ensure!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+            "Preview is available for UTF-8 text files. Download this file to open it."
+        );
+        Ok(json!({"name":name, "text":text, "truncated":truncated}))
     }
 
     fn download_start(
@@ -219,7 +375,7 @@ impl Files {
             "Finish or cancel the active transfer first"
         );
         let (directory, name) = self.root.parent(path)?;
-        let (entry, stat) = inspect(&directory, name)?;
+        let (entry, stat) = inspect_entry(&directory, name, self.root.system)?;
         ensure!(
             FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
             "Select a regular file"
@@ -395,18 +551,30 @@ impl Files {
 }
 
 fn inspect(directory: &OwnedFd, name: &str) -> Result<(OwnedFd, Stat)> {
+    inspect_entry(directory, name, false)
+}
+
+fn inspect_entry(directory: &OwnedFd, name: &str, system: bool) -> Result<(OwnedFd, Stat)> {
     let entry = openat2(
         directory,
         name,
         OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
-        RESOLVE,
+        if system {
+            ResolveFlags::NO_MAGICLINKS
+        } else {
+            RESOLVE
+        },
     )
     .context("Open workspace entry")?;
+    if system {
+        validate_system_entry(&entry)?;
+    }
     let stat = fstat(&entry)?;
     let kind = FileType::from_raw_mode(stat.st_mode);
     ensure!(
-        kind == FileType::Directory || (kind == FileType::RegularFile && stat.st_nlink == 1),
+        kind == FileType::Directory
+            || (kind == FileType::RegularFile && (system || stat.st_nlink == 1)),
         "Unsupported workspace entry"
     );
     Ok((entry, stat))
@@ -448,4 +616,110 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(output, "{byte:02x}");
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_files_follow_normal_mounts_and_links_but_deny_kernel_files_and_writes() -> Result<()>
+    {
+        if rustix::process::geteuid().is_root() {
+            assert!(FileRoot::open(Path::new("/")).is_err());
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir_in("/tmp")?;
+        std::fs::write(fixture.path().join("notes.txt"), "System files fixture")?;
+        std::os::unix::fs::symlink(
+            fixture.path().join("notes.txt"),
+            fixture.path().join("link"),
+        )?;
+        std::os::unix::fs::symlink("/proc/version", fixture.path().join("kernel"))?;
+        let mut files = Files::new(Arc::new(FileRoot::open(Path::new("/"))?));
+        let call = |files: &mut Files, op, path: &Path| {
+            files.handle(op, &json!({"path":path.strip_prefix("/").unwrap()}), || {
+                Ok(())
+            })
+        };
+        assert_eq!(call(&mut files, "list", Path::new("/"))?["root_name"], "/");
+        assert_eq!(
+            call(&mut files, "preview", &fixture.path().join("link"))?["text"],
+            "System files fixture"
+        );
+        assert!(call(&mut files, "list", Path::new("/proc")).is_err());
+        assert!(call(&mut files, "preview", &fixture.path().join("kernel")).is_err());
+        assert!(call(&mut files, "mkdir", &fixture.path().join("blocked")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_pages_preserve_order_without_duplicating_entries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut expected = Vec::new();
+        for index in 0..160 {
+            let name = format!("{index:03}-{}", "a".repeat(130));
+            std::fs::write(directory.path().join(&name), "")?;
+            expected.push(name);
+        }
+        let mut files = Files::new(Arc::new(FileRoot::open(directory.path())?));
+        let mut page = files.handle("list", &json!({"path":""}), || Ok(()))?;
+        assert!(page["next"].is_object());
+        let mut names = Vec::new();
+        for _ in 0..4 {
+            names.extend(
+                page["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["name"].as_str().unwrap().to_owned()),
+            );
+            if page["next"].is_null() {
+                break;
+            }
+            page = files.handle("list", &json!({"path":"", "after":page["next"]}), || Ok(()))?;
+        }
+        assert!(page["next"].is_null());
+        assert_eq!(names, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn file_preview_reads_nested_text_and_preserves_root_confinement() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let child = directory.path().join("notes");
+        std::fs::create_dir(&child)?;
+        std::fs::write(child.join("hello.txt"), "Halo dari Linux\n")?;
+        std::fs::write(child.join("binary.dat"), b"\x00bad")?;
+        std::os::unix::fs::symlink("hello.txt", child.join("link.txt"))?;
+        let mut files = Files::new(Arc::new(FileRoot::open(directory.path())?));
+        let listing = files.handle("list", &json!({"path":""}), || Ok(()))?;
+        assert_eq!(
+            listing["root_name"],
+            directory
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(listing["entries"][0]["name"], "notes");
+        assert_eq!(
+            files.handle("preview", &json!({"path":"notes/hello.txt"}), || Ok(()))?["text"],
+            "Halo dari Linux\n"
+        );
+        for path in [
+            "notes/link.txt",
+            "notes/binary.dat",
+            "../etc/passwd",
+            "notes",
+        ] {
+            assert!(
+                files
+                    .handle("preview", &json!({"path":path}), || Ok(()))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 }

@@ -44,19 +44,34 @@ internal fun readLanLink(value: String): HostDevice? {
 }
 
 @Composable
-internal fun LinkPairing(open: (String) -> Unit, manual: () -> Unit, share: () -> Unit) {
+internal fun PairingOptions(
+    scanQr: () -> Unit,
+    scanQrImage: () -> Unit,
+    pairing: Boolean,
+    importing: Boolean,
+    openLink: (String) -> Unit,
+    manual: () -> Unit,
+    share: () -> Unit,
+) {
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    Text("Copy the ZDesk connection link from your Linux host.")
-    Button(
+    val enabled = !pairing && !importing
+    Text("Scan the pairing QR code shown by your Linux host.")
+    Button(onClick = scanQr, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        Text(if (pairing) "Pairing…" else "Scan QR")
+    }
+    OutlinedButton(onClick = scanQrImage, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Text("Scan QR image")
+    }
+    TextButton(
+        enabled = enabled,
         onClick = {
             val clip = clipboard.primaryClip
             val value = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
-            open(value)
+            openLink(value)
         },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
     ) { Text("Paste connection link") }
-    TextButton(onClick = share) { Text("Share my certificate") }
-    TextButton(onClick = manual) { Text("Enter address and certificate manually") }
+    TextButton(onClick = share, enabled = enabled) { Text("Share my certificate") }
+    TextButton(onClick = manual, enabled = enabled) { Text("Enter address and certificate manually") }
 }
 
 @Composable
@@ -134,15 +149,35 @@ internal fun PairFields(
 }
 
 @Composable
-internal fun ConnectionActions(device: HostDevice, form: Boolean, connect: (WorkspacePage?, ConnectionPath) -> Unit) {
+internal fun ConnectionActions(
+    device: HostDevice,
+    form: Boolean,
+    tailscale: TailscaleAvailability,
+    signInTailscale: () -> Unit,
+    importTailscale: () -> Unit,
+    connect: (WorkspacePage?, ConnectionPath) -> Unit,
+) {
     val imported = device.certificate.trimStart().startsWith('{')
-    var selection by rememberSaveable(imported) {
-        mutableStateOf(if (imported) ConnectionPath.Rendezvous else ConnectionPath.Lan)
+    val tailnetEndpoint = isTailnetEndpoint(device.address)
+    var selectedPath by rememberSaveable(imported) { mutableStateOf<ConnectionPath?>(null) }
+    val selection = selectedPath ?: when {
+        imported -> ConnectionPath.Rendezvous
+        tailnetEndpoint -> ConnectionPath.Tailscale
+        else -> ConnectionPath.Lan
     }
     var menuOpen by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
-    val compatible = selection != ConnectionPath.Lan || !imported
-    val enabled = selection.available && compatible && device.address.isNotBlank() && device.certificate.isNotBlank()
+    val problem = when {
+        selection == ConnectionPath.Tailscale && !tailscale.included -> "Install the ZDesk build with Tailscale support."
+        selection == ConnectionPath.Tailscale && tailscale.importing -> "Setting up Tailscale…"
+        selection == ConnectionPath.Tailscale && !tailscale.configured -> "Sign in to the same tailnet as your host."
+        selection == ConnectionPath.Tailscale && (!tailnetEndpoint || imported) ->
+            "Enter a Tailscale IPv4 address and port with the host’s public certificate."
+        selection == ConnectionPath.Lan && tailnetEndpoint -> "Select Tailscale for this address."
+        selection == ConnectionPath.Lan && imported -> "Native LAN uses the host’s public certificate."
+        else -> null
+    }
+    val enabled = !tailscale.importing && problem == null && device.address.isNotBlank() && device.certificate.isNotBlank()
     Box {
         OutlinedButton(
             onClick = { focus.clearFocus(); menuOpen = true },
@@ -154,19 +189,23 @@ internal fun ConnectionActions(device: HostDevice, form: Boolean, connect: (Work
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             for (path in ConnectionPath.entries) {
                 if (path == ConnectionPath.Rendezvous && !imported) continue
+                if (path == ConnectionPath.Tailscale && !tailscale.included) continue
                 DropdownMenuItem(
                     text = { Text(path.label) },
-                    enabled = path.available,
-                    onClick = { selection = path; menuOpen = false },
-                    trailingIcon = if (!path.available) ({ Text("Unavailable") }) else null,
+                    onClick = { selectedPath = path; menuOpen = false },
                 )
             }
         }
     }
-    if (!selection.available) {
-        Text("This path is unavailable in this build.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-    } else if (!compatible) {
-        Text("Native LAN uses the host’s public certificate.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    problem?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    if (selection == ConnectionPath.Tailscale && tailscale.included && !tailscale.configured) {
+        OutlinedButton(
+            onClick = signInTailscale, enabled = !tailscale.importing,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) { Text("Sign in to Tailscale") }
+        TextButton(onClick = importTailscale, enabled = !tailscale.importing) {
+            Text("Import Tailscale configuration")
+        }
     }
 
     Button(

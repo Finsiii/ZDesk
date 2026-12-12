@@ -15,25 +15,37 @@ internal data class ConnectionDetails(
     val rttUs: Long = 0,
     val connectionType: String = "",
     val provider: String = "",
+    val tailscalePath: String = "",
     val generation: Int = 0,
+    val reconnectAttempt: Int = 0,
     val audio: Boolean = false,
     val hostStats: HostStats? = null,
     val access: WorkspaceAccess = WorkspaceAccess(),
 ) {
+    val tailscalePathLabel: String?
+        get() = when (tailscalePath) {
+            "direct" -> "Direct P2P"
+            "derp" -> "DERP relay"
+            "peer_relay" -> "Peer relay"
+            else -> null
+        }
+
     fun report(decoder: String, rendered: Long, videoExpected: Boolean = true): String = buildString {
         when (state) {
-            "reconnecting" -> appendLine("Reconnecting")
+            "reconnecting" -> appendLine(if (reconnectAttempt > 0) "Reconnecting · Attempt $reconnectAttempt" else "Reconnecting")
             "failed" -> appendLine("Connection failed")
             "closed" -> appendLine("Session ended")
         }
         when (provider) {
             "native_lan" -> appendLine("Provider · Native LAN")
             "rendezvous" -> appendLine("Provider · ZDesk Internet profile")
+            "tailscale" -> appendLine("Provider · Tailscale")
         }
         when (connectionType) {
             "lan" -> appendLine("LAN session")
             "direct" -> appendLine("Direct Internet session")
             "relay" -> appendLine("TURN relay session")
+            "tailscale" -> appendLine("Observed Tailscale path · ${tailscalePathLabel ?: "Unavailable"}")
         }
         if (connectMs > 0) appendLine("Connection setup · $connectMs ms")
         if (rttUs > 0) appendLine("Round-trip time · ${decimal(rttUs / 1000.0)} ms")
@@ -105,7 +117,9 @@ internal data class ConnectionDetails(
                 rttUs = json.optLong("rtt_us"),
                 connectionType = json.optString("connection_type"),
                 provider = json.optString("provider"),
+                tailscalePath = json.optString("tailscale_path"),
                 generation = json.optInt("generation"),
+                reconnectAttempt = json.optInt("attempt"),
                 audio = json.optBoolean("audio"),
                 hostStats = json.optJSONObject("host_stats")?.let(HostStats::parse),
                 access = WorkspaceAccess.parse(json.optJSONObject("access")),
@@ -119,6 +133,7 @@ internal data class ConnectionDetails(
 internal data class WorkspaceAccess(
     val metrics: Boolean = false,
     val files: Boolean = false,
+    val filesReadOnly: Boolean = false,
     val terminal: Boolean = false,
     val clipboard: Boolean = false,
 ) {
@@ -126,6 +141,7 @@ internal data class WorkspaceAccess(
         fun parse(json: JSONObject?) = WorkspaceAccess(
             metrics = json?.optBoolean("metrics") == true,
             files = json?.optBoolean("files") == true,
+            filesReadOnly = json?.optBoolean("files_read_only") == true,
             terminal = json?.optBoolean("terminal") == true,
             clipboard = json?.optBoolean("clipboard") == true,
         )

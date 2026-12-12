@@ -1,11 +1,8 @@
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -21,8 +18,8 @@ use webrtc::{
 };
 
 use super::{
-    CandidatePolicy, ClientProfile, ConnectionType, IceOptions, Peer, RTC_TIMEOUT, lease::Lease,
-    private_address,
+    CandidatePolicy, ClientProfile, ConnectionType, IceOptions, OverlayTransport, Peer,
+    PeerTransport, RTC_TIMEOUT, lease::Lease, private_address,
 };
 use crate::{
     identity::{Identity, decode_certificate},
@@ -41,6 +38,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct WorkspaceAccess {
     pub metrics: bool,
     pub files: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_read_only: bool,
     pub terminal: bool,
     #[serde(default)]
     pub clipboard: bool,
@@ -80,7 +79,7 @@ impl WorkspaceSession {
             tls.get_ref().1.alpn_protocol() == Some(WORKSPACE_ALPN),
             "workspace signaling protocol required"
         );
-        Self::accept_with(tls, local, CandidatePolicy::Lan(remote), access).await
+        Self::accept_with(tls, PeerTransport::Lan { local, remote }, access).await
     }
 
     pub async fn accept_internet(
@@ -93,22 +92,42 @@ impl WorkspaceSession {
             tls.get_ref().1.alpn_protocol() == Some(WORKSPACE_ALPN),
             "workspace signaling protocol required"
         );
-        Self::accept_with(tls, local, CandidatePolicy::Internet(ice), access).await
+        Self::accept_with(
+            tls,
+            PeerTransport::Internet {
+                local,
+                options: ice,
+            },
+            access,
+        )
+        .await
+    }
+
+    pub async fn accept_overlay(
+        tls: TlsStream<impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static>,
+        access: WorkspaceAccess,
+        overlay: OverlayTransport,
+    ) -> Result<Self> {
+        ensure!(
+            tls.get_ref().1.alpn_protocol() == Some(WORKSPACE_ALPN),
+            "workspace signaling protocol required"
+        );
+        Self::accept_with(tls, PeerTransport::Overlay(overlay), access).await
     }
 
     async fn accept_with(
         mut tls: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-        local: IpAddr,
-        policy: CandidatePolicy<'_>,
+        transport: PeerTransport<'_>,
         access: WorkspaceAccess,
     ) -> Result<Self> {
+        let policy = transport.policy();
         ensure!(access.has_any(), "no workspace capabilities granted");
         let offer: Offer = timeout(HANDSHAKE_TIMEOUT, protocol::read(&mut tls)).await??;
         ensure!(offer.revision == REVISION, "unsupported workspace revision");
         let description = RTCSessionDescription::offer(policy.validate(offer.sdp)?)?;
         ensure_data_only(&description)?;
 
-        let mut peer = Peer::workspace(local, policy.internet()).await?;
+        let mut peer = Peer::workspace(transport).await?;
         let (events, mut inbound) = ChannelEvents::new();
         let (accepted, pending) = oneshot::channel();
         let mut accepted = Some(accepted);
@@ -150,7 +169,7 @@ impl WorkspaceSession {
         })
         .await
         .context("workspace channel establishment timed out")??;
-        Self::established(tls, peer, channel, inbound, policy.internet(), access).await
+        Self::established(tls, peer, channel, inbound, policy, access).await
     }
 
     pub async fn connect_profile(
@@ -169,7 +188,14 @@ impl WorkspaceSession {
             )
             .await?;
             let local = tls.get_ref().0.local_addr()?.ip();
-            return Self::connect_with(tls, local, CandidatePolicy::Lan(address.ip())).await;
+            return Self::connect_with(
+                tls,
+                PeerTransport::Lan {
+                    local,
+                    remote: address.ip(),
+                },
+            )
+            .await;
         }
 
         ensure!(
@@ -181,15 +207,33 @@ impl WorkspaceSession {
         let tunnel = rendezvous::join(address, identity, profile.internet.pin()?, &pin).await?;
         let local = tunnel.get_ref().0.local_addr()?.ip();
         let tls = signaling::connect_with_protocol(tunnel, identity, pin, WORKSPACE_ALPN).await?;
-        Self::connect_with(tls, local, CandidatePolicy::Internet(&profile.internet.ice)).await
+        Self::connect_with(
+            tls,
+            PeerTransport::Internet {
+                local,
+                options: &profile.internet.ice,
+            },
+        )
+        .await
+    }
+
+    pub async fn connect_overlay(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+        identity: &Identity,
+        pinned: CertificateDer<'static>,
+        overlay: OverlayTransport,
+    ) -> Result<Self> {
+        let tls =
+            signaling::connect_with_protocol(stream, identity, pinned, WORKSPACE_ALPN).await?;
+        Self::connect_with(tls, PeerTransport::Overlay(overlay)).await
     }
 
     async fn connect_with(
         mut tls: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-        local: IpAddr,
-        policy: CandidatePolicy<'_>,
+        transport: PeerTransport<'_>,
     ) -> Result<Self> {
-        let mut peer = Peer::workspace(local, policy.internet()).await?;
+        let policy = transport.policy();
+        let mut peer = Peer::workspace(transport).await?;
         let (events, mut inbound) = ChannelEvents::new();
         let channel = events.attach(peer.create_data_channel(WORKSPACE_CHANNEL, None).await?);
         peer.on_data_channel(Box::new(move |channel| {
@@ -224,15 +268,7 @@ impl WorkspaceSession {
         })
         .await
         .context("workspace channel establishment timed out")??;
-        Self::established(
-            tls,
-            peer,
-            channel,
-            inbound,
-            policy.internet(),
-            answer.access,
-        )
-        .await
+        Self::established(tls, peer, channel, inbound, policy, answer.access).await
     }
 
     async fn established(
@@ -240,13 +276,13 @@ impl WorkspaceSession {
         peer: Peer,
         channel: Arc<RTCDataChannel>,
         inbound: Inbound,
-        internet: Option<&IceOptions>,
+        policy: CandidatePolicy<'_>,
         access: WorkspaceAccess,
     ) -> Result<Self> {
-        let connection_type = peer.connection_type(internet).await?;
+        let connection_type = peer.connection_type(policy).await?;
         let (end_lease, stop) = oneshot::channel();
         let (ended, lease_ended) = watch::channel(false);
-        let mut lease = Lease::new(tls, internet.is_some());
+        let mut lease = Lease::new(tls, policy.uses_heartbeat());
         let lease_worker = tokio::spawn(async move {
             let result = tokio::select! {
                 _ = stop => lease.close().await,

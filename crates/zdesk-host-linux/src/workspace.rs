@@ -1,17 +1,16 @@
 mod clipboard;
 mod files;
+mod metrics;
 mod terminal;
 
 use std::{
-    fs::{self, File},
-    io::{BufRead, BufReader},
+    fs,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use zdesk_core::{
@@ -23,6 +22,7 @@ use zdesk_core::{
 use clipboard::Clipboard;
 pub(super) use files::FileRoot;
 use files::Files;
+use metrics::Metrics;
 use terminal::Terminal;
 
 #[derive(clap::Args)]
@@ -31,7 +31,8 @@ pub(super) struct Grants {
     metrics: Vec<PathBuf>,
     #[arg(long = "files", requires = "file_root", value_name = "CERTIFICATE")]
     files: Vec<PathBuf>,
-    #[arg(long, requires = "files")]
+    /// Shared directory for explicit file grants, including persisted paired grants.
+    #[arg(long)]
     file_root: Option<PathBuf>,
     #[arg(long = "terminal", value_name = "CERTIFICATE")]
     terminal: Vec<PathBuf>,
@@ -81,6 +82,11 @@ impl Grants {
             .map(FileRoot::open)
             .transpose()?
             .map(Arc::new);
+        if root.as_deref().is_some_and(FileRoot::system) {
+            for peer in &mut peers {
+                peer.access.files_read_only = peer.access.files;
+            }
+        }
         Ok((peers, root))
     }
 }
@@ -163,6 +169,20 @@ impl Operations {
         let mut reply = match result {
             Ok(value) if value.is_object() => value,
             Ok(_) => json!({}),
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<rustix::io::Errno>()
+                        .is_some_and(|errno| {
+                            matches!(*errno, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)
+                        })
+                        || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::PermissionDenied
+                        })
+                }) =>
+            {
+                json!({"ok": false, "error": error.to_string(), "code": "permission_denied"})
+            }
             Err(error) => json!({"ok": false, "error": error.to_string()}),
         };
         if reply.get("ok").is_none() {
@@ -191,12 +211,27 @@ impl Operations {
                 ensure!(self.access.metrics, "System metrics are not authorized");
                 Ok(serde_json::to_value(self.metrics.sample()?)?)
             }
-            "list" | "mkdir" | "rename" | "delete" | "download_start" | "download_chunk"
-            | "upload_start" | "upload_chunk" | "upload_finish" | "cancel_transfer" => self
-                .files
-                .as_mut()
-                .context("File access is not authorized")?
-                .handle(op, request, ensure_open),
+            "list" | "preview" | "mkdir" | "rename" | "delete" | "download_start"
+            | "download_chunk" | "upload_start" | "upload_chunk" | "upload_finish"
+            | "cancel_transfer" => {
+                let files = self
+                    .files
+                    .as_mut()
+                    .context("File access is not authorized")?;
+                ensure!(
+                    !self.access.files_read_only
+                        || matches!(
+                            op,
+                            "list"
+                                | "preview"
+                                | "download_start"
+                                | "download_chunk"
+                                | "cancel_transfer"
+                        ),
+                    "File access is read-only"
+                );
+                files.handle(op, request, ensure_open)
+            }
             "terminal_open" | "terminal_send" | "terminal_poll" | "terminal_resize"
             | "terminal_close" => {
                 ensure!(self.access.terminal, "Terminal access is not authorized");
@@ -217,114 +252,9 @@ impl Operations {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct Snapshot {
-    cpu_percent: Option<f64>,
-    memory_total_kib: u64,
-    memory_available_kib: u64,
-    uptime_seconds: u64,
-    load_1: f64,
-}
-
-#[derive(Clone, Copy)]
-struct Cpu {
-    idle: u64,
-    total: u64,
-}
-
-impl Cpu {
-    fn read() -> Result<Self> {
-        let mut first = String::new();
-        BufReader::new(File::open("/proc/stat")?).read_line(&mut first)?;
-        let mut columns = first.split_ascii_whitespace();
-        ensure!(columns.next() == Some("cpu"), "CPU metrics unavailable");
-        let mut idle = 0u64;
-        let mut total = 0u64;
-        for (index, column) in columns.take(8).enumerate() {
-            let ticks: u64 = column.parse()?;
-            total = total.saturating_add(ticks);
-            if matches!(index, 3 | 4) {
-                idle = idle.saturating_add(ticks);
-            }
-        }
-        ensure!(total > 0, "CPU metrics unavailable");
-        Ok(Self { idle, total })
-    }
-
-    fn used_since(self, before: Self) -> Option<f64> {
-        let total = self.total.checked_sub(before.total)?;
-        let idle = self.idle.checked_sub(before.idle)?;
-        (total > 0).then(|| 100.0 * total.saturating_sub(idle) as f64 / total as f64)
-    }
-}
-
-#[derive(Default)]
-struct Metrics {
-    last: Option<(Instant, Cpu, Snapshot)>,
-}
-
-impl Metrics {
-    fn sample(&mut self) -> Result<Snapshot> {
-        let now = Instant::now();
-        if let Some((last, _, snapshot)) = self.last
-            && now.duration_since(last) < Duration::from_secs(1)
-        {
-            return Ok(snapshot);
-        }
-        let cpu = Cpu::read()?;
-        let memory = fs::read_to_string("/proc/meminfo")?;
-        let memory_kib = |label| -> Result<u64> {
-            let amount = memory
-                .lines()
-                .find_map(|line| line.strip_prefix(label))
-                .and_then(|value| value.split_ascii_whitespace().next())
-                .context("Memory metrics unavailable")?;
-            Ok(amount.parse()?)
-        };
-        let uptime = fs::read_to_string("/proc/uptime")?;
-        let uptime_seconds = uptime
-            .split('.')
-            .next()
-            .context("Uptime unavailable")?
-            .parse()?;
-        let load = fs::read_to_string("/proc/loadavg")?;
-        let load_1: f64 = load
-            .split_ascii_whitespace()
-            .next()
-            .context("Load unavailable")?
-            .parse()?;
-        let snapshot = Snapshot {
-            cpu_percent: self.last.and_then(|(_, before, _)| cpu.used_since(before)),
-            memory_total_kib: memory_kib("MemTotal:")?,
-            memory_available_kib: memory_kib("MemAvailable:")?,
-            uptime_seconds,
-            load_1,
-        };
-        self.last = Some((now, cpu, snapshot));
-        Ok(snapshot)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cpu_usage_is_normalized_to_ticks_between_samples() {
-        let before = Cpu {
-            idle: 300,
-            total: 500,
-        };
-        assert_eq!(
-            Cpu {
-                idle: 375,
-                total: 600
-            }
-            .used_since(before),
-            Some(25.0)
-        );
-        assert_eq!(before.used_since(before), None);
-    }
 
     #[test]
     fn metrics_grant_keeps_terminal_and_files_closed() {
@@ -343,11 +273,63 @@ mod tests {
         };
         let report = state.execute(&json!({"op":"metrics"})).unwrap();
         assert!(report["memory_total_kib"].as_u64().unwrap() > 0);
+        assert!(report["logical_cpus"].as_u64().unwrap_or(0) > 0);
+        assert!(report["load_5"].as_f64().is_some());
+        assert!(report["load_15"].as_f64().is_some());
+        assert!(report["storage"]["total_bytes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(report["architecture"], std::env::consts::ARCH);
+        assert!(serde_json::to_vec(&report).unwrap().len() < MAX_WORKSPACE_RECORD_BYTES);
         assert!(state.execute(&json!({"op":"list", "path":""})).is_err());
         assert!(
             state
                 .execute(&json!({"op":"terminal_open", "rows":24, "cols":80}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_files_allow_listing_and_download_but_deny_writes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("hello.txt"), b"hello world")?;
+        let mut state = Operations {
+            access: WorkspaceAccess {
+                files: true,
+                files_read_only: true,
+                ..Default::default()
+            },
+            metrics: Metrics::default(),
+            files: Some(Files::new(Arc::new(FileRoot::open(directory.path())?))),
+            terminal: Terminal::default(),
+            clipboard_display: None,
+            clipboard: None,
+            stopped: watch::channel(false).1,
+            lease_ended: watch::channel(false).1,
+        };
+        assert_eq!(
+            state.execute(&json!({"op":"list", "path":""}))?["entries"][0]["name"],
+            "hello.txt"
+        );
+        assert_eq!(
+            state.execute(&json!({"op":"download_start", "path":"hello.txt"}))?["size"],
+            11
+        );
+        for operation in [
+            "mkdir",
+            "rename",
+            "delete",
+            "upload_start",
+            "upload_chunk",
+            "upload_finish",
+        ] {
+            assert_eq!(
+                state
+                    .execute(&json!({"op":operation, "path":"hello.txt"}))
+                    .unwrap_err()
+                    .to_string(),
+                "File access is read-only"
+            );
+        }
+        assert!(directory.path().join("hello.txt").is_file());
+        Ok(())
     }
 }

@@ -138,13 +138,21 @@ impl Desktop {
         control: bool,
         permission: Option<&Path>,
     ) -> Result<Self> {
-        let token = permission.map(monitor_permission::load).transpose()?;
+        let token = permission
+            .map(monitor_permission::load)
+            .transpose()?
+            .flatten();
+        if permission.is_some() && token.is_none() {
+            tracing::info!("select a monitor and enable Allow a restore token in the local dialog");
+        }
         let (desktop, replacement) =
             Self::open_with_token(format, control, permission.is_some(), token.as_deref()).await?;
         if let Some(path) = permission {
             desktop.approved_monitor()?;
-            let token = replacement.context("portal did not renew monitor permission")?;
-            monitor_permission::store(path, &token, true)?;
+            let replacement = replacement
+                .context("select a monitor and allow a restore token in the local dialog")?;
+            monitor_permission::store(path, &replacement, token.is_some())?;
+            tracing::info!("saved portal authorization for the selected monitor");
         }
         Ok(desktop)
     }
@@ -418,6 +426,10 @@ impl Desktop {
 }
 
 pub async fn authorize_monitor(path: &Path) -> Result<()> {
+    ensure!(
+        monitor_permission::load(path)?.is_none(),
+        "monitor permission already exists; choose a new token file to authorize another monitor"
+    );
     let format = VideoFormat {
         width: 1280,
         height: 720,

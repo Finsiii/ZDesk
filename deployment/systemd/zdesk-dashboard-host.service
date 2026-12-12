@@ -1,0 +1,14 @@
+[Unit]
+Description=ZDesk desktop dashboard host
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/lib/zdesk/zdesk-dashboard-host
+EnvironmentFile=-%E/zdesk/dashboard-host.env
+RuntimeDirectory=zdesk-dashboard
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+TimeoutStopSec=12s

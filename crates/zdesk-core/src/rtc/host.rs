@@ -1,11 +1,11 @@
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::{mpsc, watch},
+    sync::watch,
     time::timeout,
 };
 use tokio_rustls::server::TlsStream;
@@ -32,6 +32,7 @@ use webrtc::{
 };
 
 use crate::{
+    input_queue::InputQueue,
     protocol::{
         self, Answer, HostStats, INPUT_CHANNEL, Input, Offer, REVISION, STATS_CHANNEL, VideoFormat,
     },
@@ -40,8 +41,8 @@ use crate::{
 };
 
 use super::{
-    CandidatePolicy, ConnectionType, IceOptions, MAX_OPUS_BYTES, Peer, VIDEO_CLOCK_RATE, codec,
-    lease::Lease, opus, sdp_has_opus, video::MAX_ACCESS_UNIT,
+    ConnectionType, IceOptions, MAX_OPUS_BYTES, OverlayTransport, Peer, PeerTransport,
+    VIDEO_CLOCK_RATE, codec, lease::Lease, opus, sdp_has_opus, video::MAX_ACCESS_UNIT,
 };
 
 const RTP_MTU: usize = 1200;
@@ -54,7 +55,7 @@ pub struct HostSession {
     audio: Option<Arc<TrackLocalStaticSample>>,
     packetizer: Box<dyn Packetizer + Send + Sync>,
     fractional_ticks: Option<u128>,
-    input: mpsc::Receiver<Input>,
+    input: Arc<InputQueue>,
     input_closed: watch::Receiver<bool>,
     picture_lost: watch::Receiver<u64>,
     stats: Option<watch::Sender<Bytes>>,
@@ -81,11 +82,10 @@ impl HostSession {
         let remote = tcp.peer_addr()?.ip();
         Self::negotiate(
             signaling,
-            local,
             format,
             control,
             audio,
-            CandidatePolicy::Lan(remote),
+            PeerTransport::Lan { local, remote },
         )
         .await
     }
@@ -109,28 +109,47 @@ impl HostSession {
         let local = signaling.get_ref().0.get_ref().0.local_addr()?.ip();
         Self::negotiate(
             signaling,
-            local,
             format,
             control,
             audio,
-            CandidatePolicy::Internet(ice),
+            PeerTransport::Internet {
+                local,
+                options: ice,
+            },
+        )
+        .await
+    }
+
+    pub async fn accept_overlay(
+        signaling: TlsStream<impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static>,
+        format: VideoFormat,
+        control: bool,
+        audio: bool,
+        overlay: OverlayTransport,
+    ) -> Result<Self> {
+        Self::negotiate(
+            signaling,
+            format,
+            control,
+            audio,
+            PeerTransport::Overlay(overlay),
         )
         .await
     }
 
     async fn negotiate(
         mut signaling: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-        local: IpAddr,
         format: VideoFormat,
         control: bool,
         audio: bool,
-        policy: CandidatePolicy<'_>,
+        transport: PeerTransport<'_>,
     ) -> Result<Self> {
+        let policy = transport.policy();
         let offer: Offer = timeout(HANDSHAKE_TIMEOUT, protocol::read(&mut signaling)).await??;
         ensure!(offer.revision == REVISION, "unsupported signaling revision");
         let offer = RTCSessionDescription::offer(policy.validate(offer.sdp)?)?;
         let audio = audio && sdp_has_opus(&offer, "recvonly")?;
-        let mut peer = Peer::new(local, policy.internet(), audio).await?;
+        let mut peer = Peer::new(transport, audio).await?;
         let track = Arc::new(TrackLocalStaticRTP::new(
             codec(),
             "desktop".into(),
@@ -171,7 +190,8 @@ impl HostSession {
         } else {
             None
         };
-        let (input_tx, input) = mpsc::channel(64);
+        let input = Arc::new(InputQueue::default());
+        let input_tx = input.clone();
         let (closed_tx, input_closed) = watch::channel(false);
         let mut input_channel_seen = false;
         peer.on_data_channel(Box::new(move |channel| {
@@ -191,7 +211,7 @@ impl HostSession {
             channel.on_message(Box::new(move |message| {
                 if control && !*closed.borrow() {
                     match Input::decode(&message.data) {
-                        Ok(input) if sender.try_send(input).is_ok() => {}
+                        Ok(input) if sender.push(input) => {}
                         _ => {
                             closed.send_replace(true);
                         }
@@ -235,11 +255,10 @@ impl HostSession {
         )
         .await??;
         peer.ready().await?;
-        let internet = policy.internet().is_some();
-        let connection_type = peer.connection_type(policy.internet()).await?;
+        let connection_type = peer.connection_type(policy).await?;
         Ok(Self {
             peer,
-            signaling: Lease::new(signaling, internet),
+            signaling: Lease::new(signaling, policy.uses_heartbeat()),
             track,
             audio,
             packetizer: Box::new(new_packetizer(
@@ -331,10 +350,13 @@ impl HostSession {
     pub async fn activity(&mut self) -> Result<Input> {
         tokio::select! {
             biased;
-            _ = self.signaling.ended() => anyhow::bail!("signaling lease closed"),
+            result = self.signaling.ended() => {
+                result.context("signaling lease closed")?;
+                anyhow::bail!("signaling lease closed")
+            },
             _ = self.peer.ended() => anyhow::bail!("WebRTC disconnected"),
             _ = self.input_closed.wait_for(|value| *value) => anyhow::bail!("input channel closed or invalid"),
-            input = self.input.recv() => input.context("input channel closed"),
+            input = self.input.recv() => input,
         }
     }
 }

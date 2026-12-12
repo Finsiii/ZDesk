@@ -1,8 +1,4 @@
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -34,7 +30,8 @@ use crate::{
 };
 
 use super::{
-    CandidatePolicy, ClientProfile, ConnectionType, Frame, MAX_OPUS_BYTES, OPUS_CLOCK_RATE, Peer,
+    ClientProfile, ConnectionType, Frame, MAX_OPUS_BYTES, OPUS_CLOCK_RATE, OverlayTransport, Peer,
+    PeerTransport,
     lease::Lease,
     private_address, sdp_has_opus,
     video::{Assembly, Reorder},
@@ -68,7 +65,14 @@ impl ClientSession {
         ensure!(private_address(address.ip()), "LAN address required");
         let signaling = signaling::connect(address, identity, pinned).await?;
         let local = signaling.get_ref().0.local_addr()?.ip();
-        Self::negotiate(signaling, local, CandidatePolicy::Lan(address.ip())).await
+        Self::negotiate(
+            signaling,
+            PeerTransport::Lan {
+                local,
+                remote: address.ip(),
+            },
+        )
+        .await
     }
 
     pub async fn connect_profile(
@@ -96,18 +100,30 @@ impl ClientSession {
         let signaling = signaling::connect_stream(tunnel, identity, host).await?;
         Self::negotiate(
             signaling,
-            local,
-            CandidatePolicy::Internet(&profile.internet.ice),
+            PeerTransport::Internet {
+                local,
+                options: &profile.internet.ice,
+            },
         )
         .await
     }
 
+    pub async fn connect_overlay(
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+        identity: &Identity,
+        pinned: CertificateDer<'static>,
+        overlay: OverlayTransport,
+    ) -> Result<Self> {
+        let signaling = signaling::connect_stream(stream, identity, pinned).await?;
+        Self::negotiate(signaling, PeerTransport::Overlay(overlay)).await
+    }
+
     async fn negotiate(
         mut signaling: impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-        local: IpAddr,
-        policy: CandidatePolicy<'_>,
+        transport: PeerTransport<'_>,
     ) -> Result<Self> {
-        let mut peer = Peer::new(local, policy.internet(), true).await?;
+        let policy = transport.policy();
+        let mut peer = Peer::new(transport, true).await?;
         let (frame_tx, frames) = mpsc::channel(4);
         let (audio_tx, audio_packets) = mpsc::channel(8);
         let (stats_tx, stats) = watch::channel(None::<HostStats>);
@@ -254,11 +270,10 @@ impl ClientSession {
         timeout(super::RTC_TIMEOUT, ready.recv())
             .await?
             .context("input channel did not open")?;
-        let internet = policy.internet().is_some();
-        let connection_type = peer.connection_type(policy.internet()).await?;
+        let connection_type = peer.connection_type(policy).await?;
         Ok(Self {
             peer,
-            signaling: Lease::new(signaling, internet),
+            signaling: Lease::new(signaling, policy.uses_heartbeat()),
             channel,
             frames,
             stats,
@@ -280,24 +295,30 @@ impl ClientSession {
 
     pub async fn next_frame(&mut self) -> Result<Frame> {
         tokio::select! {
-            _ = self.signaling.ended() => anyhow::bail!("host disconnected"),
+            result = self.signaling.ended() => {
+                result.context("host disconnected")?;
+                anyhow::bail!("host disconnected")
+            },
             _ = self.peer.ended() => anyhow::bail!("WebRTC disconnected"),
             frame = self.frames.recv() => frame.context("video track closed"),
         }
     }
 
-    pub async fn round_trip_time(&self) -> Option<Duration> {
-        let report = timeout(Duration::from_millis(150), self.peer.get_stats())
-            .await
-            .ok()?;
-        report.reports.values().find_map(|stats| match stats {
-            StatsReportType::CandidatePair(pair)
-                if pair.nominated && pair.current_round_trip_time > 0.0 =>
-            {
-                Duration::try_from_secs_f64(pair.current_round_trip_time).ok()
-            }
-            _ => None,
-        })
+    pub fn round_trip_time(&self) -> impl Future<Output = Option<Duration>> + use<> {
+        let connection = Arc::clone(&self.peer.connection);
+        async move {
+            let report = timeout(Duration::from_millis(150), connection.get_stats())
+                .await
+                .ok()?;
+            report.reports.values().find_map(|stats| match stats {
+                StatsReportType::CandidatePair(pair)
+                    if pair.nominated && pair.current_round_trip_time > 0.0 =>
+                {
+                    Duration::try_from_secs_f64(pair.current_round_trip_time).ok()
+                }
+                _ => None,
+            })
+        }
     }
 
     pub async fn send_input(&self, input: Input) -> Result<()> {
@@ -306,25 +327,25 @@ impl ClientSession {
             self.channel.ready_state() == RTCDataChannelState::Open,
             "input channel closed"
         );
-        ensure!(
-            self.channel.buffered_amount().await < 16 * 1024,
-            "input channel congested"
-        );
-        timeout(
-            Duration::from_secs(2),
-            self.channel.send(&Bytes::from(input.encode()?)),
-        )
+        timeout(Duration::from_secs(2), async {
+            ensure!(
+                self.channel.buffered_amount().await < 16 * 1024,
+                "input channel congested"
+            );
+            self.channel.send(&Bytes::from(input.encode()?)).await?;
+            Ok::<_, anyhow::Error>(())
+        })
         .await??;
         Ok(())
     }
 
     pub async fn close(mut self) -> Result<()> {
         if self.control {
-            let _ = self.send_input(Input::Release).await;
+            let _ = timeout(Duration::from_millis(350), self.send_input(Input::Release)).await;
         }
-        self.signaling.close().await?;
+        let signaling = self.signaling.close().await;
         timeout(Duration::from_secs(3), self.peer.close()).await??;
-        Ok(())
+        signaling
     }
 }
 

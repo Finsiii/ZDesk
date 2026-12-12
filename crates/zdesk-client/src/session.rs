@@ -1,7 +1,9 @@
 use std::{
     collections::HashMap,
+    future::{Future, pending},
     net::SocketAddr,
     path::Path,
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
@@ -12,23 +14,23 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use tokio::{
-    runtime::Runtime,
-    sync::{mpsc, watch},
-};
+use tokio::{runtime::Runtime, sync::watch};
 use zdesk_core::{
     identity::{Identity, decode_certificate},
+    input_queue::InputQueue,
     protocol::{Button, HostStats, Input, VideoFormat},
     rendezvous::retry_delay,
     rtc::{AudioPacket, ClientProfile, ClientSession, ConnectionType, Frame},
 };
 
 use crate::{
-    connection::{Provider, Selection},
+    connection::{Provider, Route, Selection, config_path},
     workspace,
 };
 
 const MAX_SESSIONS: usize = 4;
+const MAX_RECONNECT_ATTEMPTS: u32 = 7;
+const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_DECODER_WAIT: Duration = Duration::from_millis(40);
 const LENGTH_MASK: u64 = (1 << 22) - 1;
 const KEYFRAME_FLAG: u64 = 1 << 22;
@@ -38,7 +40,9 @@ pub(crate) const AUDIO_LENGTH_MASK: i64 = (1 << 11) - 1;
 #[serde(tag = "state", rename_all = "snake_case")]
 enum State {
     Connecting,
-    Reconnecting,
+    Reconnecting {
+        attempt: u32,
+    },
     Connected {
         format: VideoFormat,
         control: bool,
@@ -58,10 +62,11 @@ enum State {
 pub(crate) struct Session {
     state: Mutex<State>,
     provider: Provider,
+    overlay_path: Mutex<Option<&'static str>>,
     frames: Mutex<Receiver<Frame>>,
     audio: Mutex<Receiver<AudioPacket>>,
     audio_stalled: AtomicBool,
-    input: mpsc::Sender<Input>,
+    input: InputQueue,
     stop: watch::Sender<bool>,
     received: AtomicU64,
     dropped: AtomicU64,
@@ -167,20 +172,20 @@ pub(crate) fn open(
     profile: &str,
     selection: Selection,
 ) -> Result<i64> {
+    let config = config_path(identity);
     let (identity, address, profile, provider) = endpoint(identity, address, profile, selection)?;
-    let internet = provider == Provider::Rendezvous;
     let runtime = runtime()?;
     let (stop, mut stopped) = watch::channel(false);
-    let (input, mut events) = mpsc::channel(64);
     let (output, frames) = sync_channel(3);
     let (audio_output, audio) = sync_channel(6);
     let session = Arc::new(Session {
         state: Mutex::new(State::Connecting),
         provider,
+        overlay_path: Mutex::new(None),
         frames: Mutex::new(frames),
         audio: Mutex::new(audio),
         audio_stalled: AtomicBool::new(false),
-        input,
+        input: InputQueue::default(),
         stop,
         received: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
@@ -189,21 +194,45 @@ pub(crate) fn open(
     });
     let handle = insert(Handle::Desktop(Arc::clone(&session)))?;
     runtime.spawn(async move {
+        let mut route: Option<Route> = None;
         let mut generation = 0u32;
         let mut attempts = 0u32;
         loop {
+            if generation != 0 {
+                session.update(State::Reconnecting { attempt: attempts });
+            }
             let started = Instant::now();
+            let connect = async {
+                let active = match &mut route {
+                    Some(active) => active,
+                    vacant => vacant.insert(Route::start(provider, address, config.clone()).await?),
+                };
+                active.desktop(&identity, &profile).await
+            };
             let connected = tokio::select! {
                 _ = stopped.changed() => break,
-                result = ClientSession::connect_profile(address, &identity, &profile) => result,
+                result = async {
+                    if generation == 0 { return connect.await; }
+                    tokio::time::timeout(RECONNECT_ATTEMPT_TIMEOUT, connect).await
+                        .context("Desktop reconnect attempt timed out")?
+                } => result,
             };
             let mut peer = match connected {
                 Ok(peer) => peer,
-                Err(error) if generation == 0 || attempts >= 5 => {
+                Err(error) if generation == 0 || attempts >= MAX_RECONNECT_ATTEMPTS => {
                     session.fail(error);
                     return;
                 }
                 Err(_) => {
+                    if provider == Provider::Tailscale {
+                        // Restart an idle overlay node after the existing route has failed to reconnect.
+                        let stale = route.take();
+                        tokio::select! {
+                            _ = stopped.changed() => break,
+                            _ = tokio::time::timeout(Duration::from_secs(6),
+                                tokio::task::spawn_blocking(move || drop(stale))) => {}
+                        }
+                    }
                     if !wait_to_reconnect(&mut stopped, attempts).await {
                         break;
                     }
@@ -211,6 +240,7 @@ pub(crate) fn open(
                     continue;
                 }
             };
+            let Some(active) = route.as_ref() else { break };
             attempts = 0;
             generation = generation.wrapping_add(1).max(1);
             session.audio_stalled.store(false, Ordering::Relaxed);
@@ -224,11 +254,11 @@ pub(crate) fn open(
                 host_stats: peer.subscribe_stats(),
             });
             let result = session
-                .run_media(&mut peer, &output, &audio_output, &mut events, &mut stopped)
+                .run_media(&mut peer, &output, &audio_output, &mut stopped, active)
                 .await;
-            if result.is_err() && internet {
-                session.update(State::Reconnecting);
-                while events.try_recv().is_ok() {}
+            if result.is_err() {
+                session.update(State::Reconnecting { attempt: 0 });
+                session.input.clear();
                 if let Ok(frames) = session.frames.lock() {
                     while frames.try_recv().is_ok() {}
                 }
@@ -239,16 +269,15 @@ pub(crate) fn open(
                 session.dropped.store(0, Ordering::Relaxed);
                 session.bytes.store(0, Ordering::Relaxed);
                 session.rtt_us.store(0, Ordering::Relaxed);
+                if let Ok(mut path) = session.overlay_path.lock() {
+                    *path = None;
+                }
             }
             if let Err(error) = peer.close().await {
                 tracing::debug!(%error, "client network cleanup");
             }
             match result {
                 Ok(()) => break,
-                Err(error) if !internet => {
-                    session.fail(error);
-                    return;
-                }
                 Err(_) if !wait_to_reconnect(&mut stopped, attempts).await => break,
                 Err(_) => attempts += 1,
             }
@@ -272,27 +301,54 @@ impl Session {
         peer: &mut ClientSession,
         output: &std::sync::mpsc::SyncSender<Frame>,
         audio_output: &std::sync::mpsc::SyncSender<AudioPacket>,
-        events: &mut mpsc::Receiver<Input>,
         stopped: &mut watch::Receiver<bool>,
+        route: &Route,
     ) -> Result<()> {
         let mut wait_for_keyframe = false;
         let mut statistics = tokio::time::interval(Duration::from_secs(2));
         let mut audio = peer.take_audio();
         let mut last_audio = None;
+        type Diagnostics = (Option<&'static str>, Option<Duration>);
+        let mut sample: Option<Pin<Box<dyn Future<Output = Diagnostics> + Send + '_>>> = None;
         statistics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break Ok(()),
-                input = events.recv() => {
-                    let Some(input) = input else { break Ok(()) };
+                diagnostics = async {
+                    match sample.as_mut() {
+                        Some(sample) => sample.await,
+                        None => pending().await,
+                    }
+                } => {
+                    sample = None;
+                    let (path, rtt) = diagnostics;
+                    if self.provider == Provider::Tailscale
+                        && let Ok(mut current) = self.overlay_path.lock()
+                    {
+                        *current = path;
+                    }
+                    if let Some(rtt) = rtt {
+                        self.rtt_us.store((rtt.as_micros() as u64).max(1), Ordering::Relaxed);
+                    }
+                }
+                input = self.input.recv() => {
+                    let input = input?;
                     if let Err(error) = peer.send_input(input).await {
                         break Err(error);
                     }
                 }
                 _ = statistics.tick() => {
-                    if let Some(rtt) = peer.round_trip_time().await {
-                        self.rtt_us.store((rtt.as_micros() as u64).max(1), Ordering::Relaxed);
+                    if sample.is_none() {
+                        let rtt = peer.round_trip_time();
+                        let path = async {
+                            if self.provider == Provider::Tailscale {
+                                route.observed_path().await
+                            } else {
+                                None
+                            }
+                        };
+                        sample = Some(Box::pin(async move { tokio::join!(path, rtt) }));
                     }
                     if audio.is_some() && last_audio.is_some_and(|last: Instant| last.elapsed() >= Duration::from_secs(5)) {
                         audio = None;
@@ -356,6 +412,9 @@ impl Session {
         let state = self.state.lock().ok()?;
         let mut details = serde_json::to_value(&*state).ok()?;
         details["provider"] = serde_json::to_value(self.provider).ok()?;
+        if let Some(path) = self.overlay_path.lock().ok().and_then(|path| *path) {
+            details["tailscale_path"] = path.into();
+        }
         if let State::Connected { host_stats, .. } = &*state
             && let Some(stats) = host_stats.borrow().as_ref()
         {
@@ -402,7 +461,7 @@ impl Session {
         if !matches!(*state, State::Connected { control: true, .. }) {
             return false;
         }
-        if self.input.try_send(input).is_err() {
+        if !self.input.push(input) {
             self.stop.send_replace(true);
             return false;
         }
@@ -413,7 +472,7 @@ impl Session {
         if self
             .state
             .lock()
-            .is_ok_and(|state| matches!(*state, State::Reconnecting))
+            .is_ok_and(|state| matches!(*state, State::Reconnecting { .. }))
         {
             return Err(());
         }
@@ -489,5 +548,116 @@ impl Session {
         destination.copy_from_slice(&packet.encoded);
         debug_assert!(size as i64 <= AUDIO_LENGTH_MASK);
         (packet.presentation_us as i64) << 11 | size as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zdesk_core::{
+        rtc::HostSession,
+        signaling::{SignalingServer, Trust},
+    };
+
+    #[tokio::test]
+    async fn authenticated_lan_session_reopens_after_the_host_closes_its_peer() -> Result<()> {
+        let client = Identity::generate()?;
+        let host = Identity::generate()?;
+        let server = SignalingServer::new(
+            &host,
+            vec![Trust {
+                certificate: decode_certificate(&client.public())?,
+                control: false,
+            }],
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let identity_path = std::env::temp_dir().join(format!(
+            "zdesk-lan-reconnect-{}-{}.identity",
+            std::process::id(),
+            address.port()
+        ));
+        client.write_new(&identity_path)?;
+        let opened = open(
+            &identity_path,
+            &address.to_string(),
+            &host.public(),
+            Selection::NativeLan,
+        );
+        std::fs::remove_file(identity_path)?;
+        let handle = opened?;
+        let result = async {
+            let format = VideoFormat {
+                width: 960,
+                height: 540,
+                fps: 30,
+            };
+            let accept = || async {
+                let (socket, _) = listener.accept().await?;
+                let (tls, control) = server.accept(socket).await?;
+                HostSession::accept(tls, format, control).await
+            };
+            let wait_generation = |expected| async move {
+                loop {
+                    let state = details(handle).context("client session disappeared")?;
+                    let state: serde_json::Value = serde_json::from_str(&state)?;
+                    if state["generation"] == expected {
+                        return Ok(());
+                    }
+                    ensure!(
+                        state["state"] != "failed",
+                        "LAN session closed: {}",
+                        state["message"]
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (peer, _) = tokio::try_join!(accept(), wait_generation(1))?;
+            drop(peer);
+            let (_peer, _) = tokio::try_join!(accept(), wait_generation(2))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), result).await;
+        close(handle);
+        outcome?
+    }
+
+    #[test]
+    fn burst_of_absolute_motion_keeps_the_session_open() {
+        let (stop, stopped) = watch::channel(false);
+        let (_frames_out, frames) = sync_channel(3);
+        let (_audio_out, audio) = sync_channel(6);
+        let (_stats_out, host_stats) = watch::channel(None);
+        let session = Session {
+            state: Mutex::new(State::Connected {
+                format: VideoFormat {
+                    width: 960,
+                    height: 540,
+                    fps: 30,
+                },
+                control: true,
+                connect_ms: 0,
+                connection_type: ConnectionType::Tailscale,
+                generation: 1,
+                audio: false,
+                host_stats,
+            }),
+            provider: Provider::Tailscale,
+            overlay_path: Mutex::new(None),
+            frames: Mutex::new(frames),
+            audio: Mutex::new(audio),
+            audio_stalled: Default::default(),
+            input: InputQueue::default(),
+            stop,
+            received: Default::default(),
+            dropped: Default::default(),
+            bytes: Default::default(),
+            rtt_us: Default::default(),
+        };
+        for x in 0..512 {
+            assert!(session.record(0, x, 0), "move {x} was rejected");
+        }
+        assert!(session.record(1, 1, 0));
+        assert!(!*stopped.borrow());
     }
 }

@@ -1,0 +1,323 @@
+#include "controller.hpp"
+
+#include <QCoreApplication>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QProcessEnvironment>
+#include <QSaveFile>
+#include <QSettings>
+#include <QStandardPaths>
+
+namespace {
+constexpr int statusIntervalMs = 1800;
+constexpr int socketTimeoutMs = 1500;
+constexpr int serviceStartTimeoutMs = 26000;
+constexpr int responseLimit = 96 * 1024;
+const auto unit = QStringLiteral("zdesk-dashboard-host.service");
+}
+
+DashboardController::DashboardController(QObject *parent)
+    : QObject(parent),
+      m_config(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/zdesk"),
+      m_socketPath(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/zdesk-dashboard/host.sock") {
+    const QSettings settings;
+    m_transport = settings.value("transport", QFileInfo::exists(configFile()) ? "tailnet" : "lan").toString();
+    m_scope = settings.value("scope", "share").toString();
+    m_poll.setInterval(statusIntervalMs);
+    m_deadline.setSingleShot(true);
+    m_loginDeadline.setSingleShot(true);
+    m_socket.setReadBufferSize(responseLimit + 1);
+    m_service.setStandardOutputFile(QProcess::nullDevice());
+    m_service.setStandardErrorFile(QProcess::nullDevice());
+    m_login.setStandardErrorFile(QProcess::nullDevice());
+
+    connect(&m_poll, &QTimer::timeout, this, &DashboardController::refresh);
+    connect(&m_deadline, &QTimer::timeout, this, &DashboardController::unavailable);
+    connect(&m_socket, &QLocalSocket::connected, this, [this] { m_socket.write(m_request); });
+    connect(&m_socket, &QLocalSocket::readyRead, this, &DashboardController::readResponse);
+    connect(&m_socket, &QLocalSocket::errorOccurred, this, [this] {
+        if (!m_pending.isEmpty()) unavailable();
+    });
+    connect(&m_service, &QProcess::finished, this, [this](int code) { serviceFinished(code); });
+    connect(&m_service, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) serviceFinished(1);
+    });
+    connect(&m_login, &QProcess::readyReadStandardOutput, this, &DashboardController::readLogin);
+    connect(&m_login, &QProcess::stateChanged, this, &DashboardController::changed);
+    connect(&m_login, &QProcess::finished, this, [this](int code) {
+        readLogin();
+        m_browser.clear();
+        m_loginDeadline.stop();
+        if (code != 0 && !m_loginCanceled)
+            setMessage(tr("Tailscale sign-in ended before verification. Check your network or try again."), true);
+        else emit changed();
+    });
+    connect(&m_login, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            m_loginDeadline.stop();
+            setMessage(tr("Could not launch Tailscale sign-in. Check the ZDesk installation."), true);
+        }
+    });
+    connect(&m_loginDeadline, &QTimer::timeout, this, [this] {
+        cancelSignIn();
+        setMessage(tr("Tailscale sign-in timed out. Try again when you can approve it in your browser."), true);
+    });
+}
+
+QString DashboardController::configFile() const { return m_config + "/host-tailscale.json"; }
+
+QString DashboardController::binary(const QString &name) const {
+    return QCoreApplication::applicationDirPath() + '/' + name;
+}
+
+QString DashboardController::auth() const {
+    if (loginBusy()) return browserReady() ? tr("Waiting for browser approval") : tr("Checking Tailscale");
+    if (m_state == "online" && m_liveTransport == "tailnet") return tr("Connected to tailnet");
+    if (m_verified) return tr("Sign-in verified");
+    return QFileInfo::exists(configFile()) ? tr("Configuration saved") : tr("Sign-in required");
+}
+
+void DashboardController::setTransport(const QString &transport) {
+    if (m_state != "offline" || (transport != "lan" && transport != "tailnet")) return;
+    m_transport = transport;
+    QSettings().setValue("transport", transport);
+    emit changed();
+}
+
+void DashboardController::setScope(const QString &scope) {
+    if (m_state != "offline" || (scope != "share" && scope != "system")) return;
+    m_scope = scope;
+    QSettings().setValue("scope", scope);
+    emit changed();
+}
+
+void DashboardController::setVisible(bool visible) {
+    m_visible = visible;
+    if (!visible) {
+        m_poll.stop();
+        return;
+    }
+    if (m_state == "online" || m_state == "starting") m_poll.start();
+    refresh();
+}
+
+void DashboardController::refresh() {
+    request({{"op", "status"}});
+}
+
+void DashboardController::start() {
+    if (m_state != "offline" || loginBusy() || m_service.state() != QProcess::NotRunning) return;
+    if (m_transport == "tailnet" && !QFileInfo::exists(configFile())) {
+        setMessage(tr("Sign in to Tailscale before starting an Internet host."), true);
+        return;
+    }
+    if (!QDir().mkpath(m_config)) {
+        setMessage(tr("Could not open the ZDesk settings directory."), true);
+        return;
+    }
+    QSaveFile settings(m_config + "/dashboard-host.env");
+    const auto content = QString("ZDESK_DASHBOARD_TRANSPORT=%1\nZDESK_DASHBOARD_SCOPE=%2\n").arg(m_transport, m_scope).toUtf8();
+    if (!settings.open(QIODevice::WriteOnly)
+        || !settings.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+        || settings.write(content) != content.size() || !settings.commit()) {
+        setMessage(tr("Could not save host settings."), true);
+        return;
+    }
+    m_state = "starting";
+    m_starting.start();
+    setMessage(tr("Starting the background host."));
+    if (m_visible) m_poll.start();
+    m_service.start("systemctl", {"--user", "start", unit});
+}
+
+void DashboardController::stop() {
+    if ((m_state != "online" && m_state != "starting") || m_service.state() != QProcess::NotRunning) return;
+    m_state = "stopping";
+    m_poll.stop();
+    clearSocket();
+    m_qr.clear();
+    m_remaining = 0;
+    setMessage(tr("Stopping the host and ending its active session."));
+    m_service.start("systemctl", {"--user", "stop", unit});
+}
+
+void DashboardController::serviceFinished(int code) {
+    if (m_state == "stopping" && code == 0) {
+        unavailable();
+        setMessage(tr("Host stopped."));
+    } else if (code != 0) {
+        m_starting.invalidate();
+        unavailable();
+        setMessage(tr("Could not control the ZDesk user service. Check the service log for details."), true);
+        refresh();
+    } else if (m_state == "starting") {
+        refresh();
+    }
+}
+
+void DashboardController::pair(bool control, bool metrics, bool files, bool terminal) {
+    if (m_state != "online") return;
+    request({{"op", "pair"}, {"control", control}, {"metrics", metrics}, {"files", files}, {"terminal", terminal}});
+}
+
+void DashboardController::cancelPairing() {
+    if (m_state != "online") return;
+    request({{"op", "cancel"}});
+}
+
+void DashboardController::request(const QJsonObject &command) {
+    const auto op = command.value("op").toString();
+    if (!m_pending.isEmpty()) {
+        if (m_pending != "status" || op == "status") return;
+        clearSocket();
+    }
+    m_pending = op;
+    m_request = QJsonDocument(command).toJson(QJsonDocument::Compact) + '\n';
+    m_deadline.start(socketTimeoutMs);
+    m_socket.connectToServer(m_socketPath);
+}
+
+void DashboardController::clearSocket() {
+    m_pending.clear();
+    m_request.clear();
+    m_deadline.stop();
+    m_socket.abort();
+}
+
+void DashboardController::readResponse() {
+    if (!m_socket.canReadLine()) {
+        if (m_socket.bytesAvailable() > responseLimit) unavailable();
+        return;
+    }
+    const auto reply = QJsonDocument::fromJson(m_socket.readLine(responseLimit + 1)).object();
+    const auto op = m_pending;
+    clearSocket();
+    if (reply.isEmpty()) {
+        unavailable();
+        return;
+    }
+    if (!reply.value("ok").toBool()) {
+        setMessage(reply.value("error").toString(tr("The host rejected the request.")), true);
+        return;
+    }
+
+    const auto previous = m_state;
+    const bool invitationFinished = !m_qr.isEmpty() && reply.value("invitation_seconds").toInt() == 0;
+    const bool deviceAdded = m_paired < reply.value("paired").toInt();
+    m_state = "online";
+    m_liveTransport = reply.value("transport").toString();
+    m_address = reply.value("address").toString();
+    m_fileRoot = reply.value("file_root").toString();
+    m_paired = reply.value("paired").toInt();
+    m_inUse = reply.value("in_use").toBool();
+    m_remaining = reply.value("invitation_seconds").toInt();
+    if (op == "pair") m_qr = "data:image/png;base64," + reply.value("qr").toString();
+    if (m_remaining == 0) m_qr.clear();
+    if (m_visible && !m_poll.isActive()) m_poll.start();
+    if (previous != m_state) setMessage(tr("Host ready."));
+    else if (deviceAdded) setMessage(tr("New device paired."));
+    else if (invitationFinished && op != "cancel") setMessage(tr("The pairing invitation was used or expired."));
+    else if (op == "cancel") setMessage(tr("Pairing invitation canceled."));
+    else if (op == "pair") setMessage({});
+    else emit changed();
+}
+
+void DashboardController::unavailable() {
+    const auto op = m_pending;
+    clearSocket();
+    if (m_state == "starting" && m_starting.isValid()
+        && m_starting.elapsed() < serviceStartTimeoutMs && !op.isEmpty()) return;
+    const bool startupFailed = m_state == "starting";
+    const bool hostLost = m_state == "online";
+    m_state = "offline";
+    m_address.clear();
+    m_fileRoot.clear();
+    m_inUse = false;
+    m_paired = 0;
+    m_qr.clear();
+    m_remaining = 0;
+    m_poll.stop();
+    if (startupFailed) setMessage(tr("The host did not become ready. Check Tailscale sign-in and the user service log."), true);
+    else if (hostLost) setMessage(tr("The background host is no longer reachable."), true);
+    else emit changed();
+}
+
+void DashboardController::signIn() {
+    if (loginBusy() || m_state != "offline") return;
+    if (!QDir().mkpath(m_config)) {
+        setMessage(tr("Could not open the ZDesk settings directory."), true);
+        return;
+    }
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("ZDESK_TSNET_LIBRARY", binary("libzdesk_tsnet.so"));
+    m_login.setProcessEnvironment(environment);
+    m_loginOutput.clear();
+    m_browser.clear();
+    m_loginCanceled = false;
+    m_verified = false;
+    setMessage(tr("Checking whether this laptop is signed in."));
+    m_loginDeadline.start(180000);
+    m_login.start(binary("zdesk-host"), {"tailscale-login", "--config", configFile(), "--json"});
+}
+
+void DashboardController::readLogin() {
+    m_loginOutput += m_login.readAllStandardOutput();
+    if (m_loginOutput.size() > 4096) {
+        cancelSignIn();
+        setMessage(tr("Could not read the Tailscale sign-in response."), true);
+        return;
+    }
+    for (auto end = m_loginOutput.indexOf('\n'); end >= 0; end = m_loginOutput.indexOf('\n')) {
+        const auto event = QJsonDocument::fromJson(m_loginOutput.first(end)).object();
+        m_loginOutput.remove(0, end + 1);
+        const auto state = event.value("state").toString();
+        if (state == "ready") {
+            m_verified = true;
+            setMessage(tr("Tailscale sign-in verified. You can start the host."));
+        } else if (state == "browser") {
+            const QUrl url(event.value("url").toString(), QUrl::StrictMode);
+            if (url.isValid() && url.scheme() == "https" && url.host() == "login.tailscale.com" && url.userInfo().isEmpty()) {
+                m_browser = url;
+                setMessage(tr("Approve this laptop in your browser, then return here."));
+                openBrowser();
+            } else {
+                cancelSignIn();
+                setMessage(tr("The enrollment profile requires its configured control server."), true);
+            }
+        }
+    }
+}
+
+void DashboardController::openBrowser() {
+    if (browserReady() && !QDesktopServices::openUrl(m_browser))
+        setMessage(tr("Could not open the system browser."), true);
+}
+
+void DashboardController::cancelSignIn() {
+    if (!loginBusy()) return;
+    m_loginCanceled = true;
+    m_browser.clear();
+    m_loginDeadline.stop();
+    m_login.terminate();
+    setMessage(tr("Tailscale sign-in canceled."));
+}
+
+void DashboardController::openClient() {
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("ZDESK_TSNET_LIBRARY", binary("libzdesk_tsnet.so"));
+    auto libraryPath = QCoreApplication::applicationDirPath();
+    if (environment.contains("LD_LIBRARY_PATH")) libraryPath += ':' + environment.value("LD_LIBRARY_PATH");
+    environment.insert("LD_LIBRARY_PATH", libraryPath);
+    QProcess client;
+    client.setProcessEnvironment(environment);
+    client.setProgram(binary("zdesk-desktop"));
+    if (!client.startDetached()) setMessage(tr("Could not open the ZDesk desktop client."), true);
+}
+
+void DashboardController::setMessage(const QString &message, bool failed) {
+    m_message = message;
+    m_failed = failed;
+    emit changed();
+}

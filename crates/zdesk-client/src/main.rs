@@ -9,6 +9,9 @@ use zdesk_core::{
     rtc::{ClientSession, WorkspaceSession},
 };
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use zdesk_core::{identity::decode_certificate, tailscale::Node};
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -28,6 +31,8 @@ enum Command {
         identity: PathBuf,
         #[arg(long)]
         host_cert: PathBuf,
+        #[arg(long)]
+        tailscale_config: Option<PathBuf>,
         #[arg(long = "request", required = true)]
         requests: Vec<String>,
         #[arg(long)]
@@ -40,6 +45,8 @@ enum Command {
         identity: PathBuf,
         #[arg(long)]
         host_cert: PathBuf,
+        #[arg(long)]
+        tailscale_config: Option<PathBuf>,
         #[arg(long, default_value_t = 60)]
         frames: usize,
         #[arg(long, conflicts_with_all = ["frames", "hold_input"], value_parser = clap::value_parser!(u64).range(1..=120))]
@@ -61,14 +68,36 @@ async fn main() -> Result<()> {
             address,
             identity,
             host_cert,
+            tailscale_config,
             requests,
             hold,
         } => {
             let identity = Identity::load(&identity)?;
             let profile =
                 std::fs::read_to_string(host_cert).context("read host certificate or profile")?;
-            let mut session =
-                WorkspaceSession::connect_profile(address, &identity, &profile).await?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let tailnet = start_tailnet(tailscale_config).await?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let mut session = if let Some(node) = &tailnet {
+                let (stream, overlay) = node.open_session(address).await?;
+                WorkspaceSession::connect_overlay(
+                    stream,
+                    &identity,
+                    decode_certificate(&profile)?,
+                    overlay,
+                )
+                .await?
+            } else {
+                WorkspaceSession::connect_profile(address, &identity, &profile).await?
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let mut session = {
+                ensure!(
+                    tailscale_config.is_none(),
+                    "Embedded Tailscale is unavailable on this platform"
+                );
+                WorkspaceSession::connect_profile(address, &identity, &profile).await?
+            };
             for request in requests {
                 session.send(request.as_bytes()).await?;
                 let reply = timeout_at(Instant::now() + Duration::from_secs(15), session.receive())
@@ -87,6 +116,7 @@ async fn main() -> Result<()> {
             address,
             identity,
             host_cert,
+            tailscale_config,
             frames,
             seconds,
             h264,
@@ -98,7 +128,29 @@ async fn main() -> Result<()> {
             let profile =
                 std::fs::read_to_string(host_cert).context("read host certificate or profile")?;
             let start = std::time::Instant::now();
-            let mut session = ClientSession::connect_profile(address, &identity, &profile).await?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let tailnet = start_tailnet(tailscale_config).await?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let mut session = if let Some(node) = &tailnet {
+                let (stream, overlay) = node.open_session(address).await?;
+                ClientSession::connect_overlay(
+                    stream,
+                    &identity,
+                    decode_certificate(&profile)?,
+                    overlay,
+                )
+                .await?
+            } else {
+                ClientSession::connect_profile(address, &identity, &profile).await?
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let mut session = {
+                ensure!(
+                    tailscale_config.is_none(),
+                    "Embedded Tailscale is unavailable on this platform"
+                );
+                ClientSession::connect_profile(address, &identity, &profile).await?
+            };
             let connected = start.elapsed();
             let mut output = h264.map(std::fs::File::create).transpose()?;
             let (mut bytes, mut idrs) = (0, 0);
@@ -158,6 +210,11 @@ async fn main() -> Result<()> {
             let format = session.format;
             let control = session.control;
             let connection_type = session.connection_type;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(node) = &tailnet {
+                let observed = node.observed_path(address.ip()).await;
+                println!("tailscale_path={observed:?}");
+            }
             if hold_input {
                 session
                     .send_input(Input::Key {
@@ -187,4 +244,12 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn start_tailnet(path: Option<PathBuf>) -> Result<Option<std::sync::Arc<Node>>> {
+    match path {
+        Some(path) => Ok(Some(Node::start(path).await?)),
+        None => Ok(None),
+    }
 }

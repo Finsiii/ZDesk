@@ -6,19 +6,23 @@ use zdesk_core::{
     identity::Identity,
     rendezvous,
     rtc::{HostSession, Internet, WorkspaceSession},
-    signaling::{SessionGrant, SignalingServer},
+    signaling::SessionGrant,
 };
 
-use crate::{Sessions, stream, workspace};
+use crate::{Sessions, pairing::Authentication, stream, workspace};
 
 pub(super) struct Registration {
     address: SocketAddr,
-    identity: Identity,
+    identity: Arc<Identity>,
     profile: Internet,
 }
 
 impl Registration {
-    pub(super) fn new(address: SocketAddr, identity: Identity, profile: Internet) -> Result<Self> {
+    pub(super) fn new(
+        address: SocketAddr,
+        identity: Arc<Identity>,
+        profile: Internet,
+    ) -> Result<Self> {
         profile.pin()?;
         Ok(Self {
             address,
@@ -29,7 +33,7 @@ impl Registration {
 
     pub(super) async fn run(
         self,
-        signaling: Arc<SignalingServer>,
+        signaling: Authentication,
         session: Arc<Semaphore>,
         sessions: Sessions,
         mut stopped: watch::Receiver<bool>,
@@ -41,9 +45,8 @@ impl Registration {
                 let pending =
                     rendezvous::register(self.address, &self.identity, self.profile.pin()?).await?;
                 tracing::info!("ZDesk rendezvous registered");
-                let (tls, grant) = signaling
-                    .accept_session_stream(pending.wait().await?)
-                    .await?;
+                let stream = pending.wait().await?;
+                let (tls, grant) = signaling.signaling()?.accept_session_stream(stream).await?;
                 let lease = session
                     .clone()
                     .try_acquire_owned()

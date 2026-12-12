@@ -24,6 +24,8 @@ use crate::{
 };
 
 const PIPEWIRE_SOURCE: &str = "zdesk_portal_capture";
+const PIPEWIRE_RESTART_LIMIT: u8 = 3;
+const PIPEWIRE_RESTART_RESET: Duration = Duration::from_secs(30);
 const ENCODERS: &[&str] = &["vah264enc", "nvh264enc", "x264enc"];
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -91,20 +93,22 @@ pub fn spawn(source: Source, settings: Settings) -> Capture {
                 &publish,
             )
         };
-        let result = match run() {
-            Err(error)
-                if error.is::<PipeWireLinkLost>()
-                    && matches!(&source, Source::PipeWire(_))
-                    && !sender.is_closed() =>
-            {
-                tracing::warn!(%error, "reopening the authorized PipeWire stream");
-                publish.send_replace(None);
-                run().context("could not restore the authorized PipeWire stream")
+        let mut recovery = PipeWireRecovery::default();
+        while let Err(error) = run() {
+            if sender.is_closed() {
+                break;
             }
-            other => other,
-        };
-        if let Err(error) = result {
-            let _ = sender.blocking_send(Err(error));
+            if !matches!(&source, Source::PipeWire(_)) || !error.is::<PipeWireLinkLost>() {
+                let _ = sender.blocking_send(Err(error));
+                break;
+            }
+            let Some(attempt) = recovery.next_restart(Instant::now()) else {
+                tracing::warn!(%error, "authorized PipeWire stream exhausted its restart limit");
+                let _ = sender.blocking_send(Err(error));
+                break;
+            };
+            tracing::warn!(%error, attempt, "reopening the authorized PipeWire stream");
+            publish.send_replace(None);
         }
     });
     Capture {
@@ -163,7 +167,7 @@ fn capture(
             failures.push(format!("{encoder} missing"));
             continue;
         }
-        let (source, _remote) = match source {
+        let (launch, _remote) = match source {
             Source::X11 { display, monitor } => (x11_source(display, monitor.as_ref()), None),
             Source::PipeWire(stream) => {
                 let (launch, fd) = tokio::runtime::Handle::current().block_on(async {
@@ -174,7 +178,7 @@ fn capture(
             }
         };
         match start(
-            &source,
+            &launch,
             settings,
             encoder,
             policy.budget().bitrate,
@@ -199,6 +203,7 @@ fn capture(
                     (publish, status),
                 );
             }
+            Err(error) if error.is::<PipeWireLinkLost>() => return Err(error),
             Err(error) => {
                 tracing::warn!(encoder, %error, "encoder initialization failed");
                 failures.push(format!("{encoder}: {error:#}"));
@@ -412,6 +417,29 @@ impl RunningCapture {
     }
 }
 
+#[derive(Default)]
+struct PipeWireRecovery {
+    attempts: u8,
+    last_restart: Option<Instant>,
+}
+
+impl PipeWireRecovery {
+    fn next_restart(&mut self, now: Instant) -> Option<u8> {
+        if self
+            .last_restart
+            .is_some_and(|previous| now.duration_since(previous) >= PIPEWIRE_RESTART_RESET)
+        {
+            self.attempts = 0;
+        }
+        if self.attempts == PIPEWIRE_RESTART_LIMIT {
+            return None;
+        }
+        self.last_restart = Some(now);
+        self.attempts += 1;
+        Some(self.attempts)
+    }
+}
+
 #[derive(Debug)]
 struct PipeWireLinkLost;
 
@@ -450,6 +478,19 @@ fn check_bus(pipeline: &Pipeline) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipewire_retries_are_bounded_and_reset_after_an_uninterrupted_interval() {
+        let mut recovery = PipeWireRecovery::default();
+        let start = Instant::now();
+        let mut now = start;
+        for attempt in 1..=PIPEWIRE_RESTART_LIMIT {
+            now = start + Duration::from_secs(u64::from(attempt));
+            assert_eq!(recovery.next_restart(now), Some(attempt));
+        }
+        assert_eq!(recovery.next_restart(now + Duration::from_secs(1)), None);
+        assert_eq!(recovery.next_restart(now + PIPEWIRE_RESTART_RESET), Some(1));
+    }
 
     #[test]
     fn only_lost_portal_source_links_allow_recovery() {

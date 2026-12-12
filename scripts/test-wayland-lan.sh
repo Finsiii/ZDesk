@@ -79,27 +79,32 @@ for _ in {1..90}; do
 done
 : "${address:?Wayland test listener missing}"
 duration=(--frames "${ZDESK_TEST_FRAMES:-60}")
-if [[ "${ZDESK_TEST_PIPEWIRE_UNLINK:-0}" == 1 ]]; then
+unlinks="${ZDESK_TEST_PIPEWIRE_UNLINK:-0}"
+[[ "$unlinks" =~ ^[0-3]$ ]] || { printf 'Set ZDESK_TEST_PIPEWIRE_UNLINK to 0–3\n' >&2; exit 2; }
+if (( unlinks > 0 )); then
     duration=(--seconds 12)
     (
-        for _ in {1..50}; do
-            if grep -q 'capture running' "$fixture/host.log"; then
-                link="$(timeout 2 pw-dump | jq -r '
+        for ((attempt=1; attempt<=unlinks; attempt++)); do
+            link=
+            for _ in {1..40}; do
+                if (( $(grep -c 'capture running' "$fixture/host.log") >= attempt )); then
+                    link="$(timeout 2 pw-dump | jq -r '
                     [.[] | select(.type == "PipeWire:Interface:Node" and
                         (.info.props."application.name" == "ZDesk" or
                          (.info.props."node.name" | strings | contains("ZDesk")))) | .id] as $nodes
                     | first(.[] | select(.type == "PipeWire:Interface:Link" and
                         (.info."input-node-id" as $node | $nodes | index($node))) | .id)
-                ')"
-                if [[ -n "$link" ]]; then
-                    pw-cli destroy "$link"
-                    exit 0
+                    ')"
+                    if [[ -n "$link" ]]; then break; fi
                 fi
+                sleep .15
+            done
+            if [[ -z "$link" ]]; then
+                printf 'No ZDesk capture link found for interruption %d\n' "$attempt" >&2
+                exit 1
             fi
-            sleep .15
+            pw-cli destroy "$link"
         done
-        printf 'No ZDesk capture link found in the isolated PipeWire instance\n' >&2
-        exit 1
     ) &
     pids+=("$!")
 fi
@@ -108,11 +113,11 @@ if ! target/debug/zdesk-client test --address "$address" --identity "$fixture/cl
     for log in "$fixture"/*.log; do tail -50 "$log"; done
     exit 1
 fi
-if [[ "${ZDESK_TEST_PIPEWIRE_UNLINK:-0}" == 1 ]]; then
+if (( unlinks > 0 )); then
     wait "${pids[-1]}"
     unset 'pids[-1]'
     grep 'reopening the authorized PipeWire stream' "$fixture/host.log"
-    test "$(grep -c 'capture running' "$fixture/host.log")" = 2
+    test "$(grep -c 'capture running' "$fixture/host.log")" = "$((unlinks + 1))"
     test "$(grep -c 'WebRTC session established' "$fixture/host.log")" = 1
     frames="$(sed -nE 's/.* frames=([0-9]+).*/\1/p' "$fixture/received.log")"
     (( frames >= 5 ))

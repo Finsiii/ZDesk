@@ -75,6 +75,7 @@ async fn workspace_only_host_sends_bounded_ordered_records_and_closes_the_lease(
     let client = Identity::generate()?;
     let access = WorkspaceAccess {
         files: true,
+        files_read_only: true,
         terminal: true,
         ..WorkspaceAccess::default()
     };

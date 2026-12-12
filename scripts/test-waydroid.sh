@@ -9,40 +9,23 @@ package=com.zerobits.zdesk
 activity="$package/.MainActivity"
 adb=(adb -s "$serial")
 test "$("${adb[@]}" get-state)" = device
-read_ui() {
-    "${adb[@]}" shell uiautomator dump /sdcard/zdesk-test-view.xml >/dev/null
-    "${adb[@]}" exec-out cat /sdcard/zdesk-test-view.xml >"$fixture/view.xml"
-    "${adb[@]}" shell rm /sdcard/zdesk-test-view.xml
-}
-
-tap_ui() {
-    local x y
-    read_ui
-    local point
-    point="$(python - "$fixture/view.xml" "$1" "$2" <<'PY'
-import re
-import sys
-import xml.etree.ElementTree as ET
-
-root = ET.parse(sys.argv[1])
-node = next((node for node in root.iter("node") if node.get(sys.argv[2]) == sys.argv[3]), None)
-if node is None:
-    sys.exit(f"Waydroid control missing: {sys.argv[2]}={sys.argv[3]!r}")
-x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
-print((x1 + x2) // 2, (y1 + y2) // 2)
-PY
-    )" || return 1
-    read -r x y <<<"$point"
-    "${adb[@]}" shell input tap "$x" "$y"
-}
+source scripts/lib/waydroid-device-ui.sh
 
 mode="${ZDESK_WAYDROID_MODE:-lan}"
+pair_qr="${ZDESK_TEST_PAIR_QR:-0}"
+qr_path=
 case "$mode" in lan|direct|relay) ;; *) printf 'Invalid Waydroid mode\n' >&2; exit 2 ;; esac
 if [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 && "$mode" != lan ]]; then
     printf 'Connection links require LAN mode\n' >&2
     exit 2
 fi
+if [[ "$pair_qr" == 1 ]] &&
+    [[ "$mode" != lan || "${ZDESK_TEST_LAN_LINK:-0}" == 1 || "${ZDESK_WAYDROID_ITERATIONS:-1}" != 1 ]]; then
+    printf 'QR pairing requires one LAN iteration without a legacy LAN link\n' >&2
+    exit 2
+fi
 source scripts/lib/isolated-x11.sh
+guest_view="/data/local/tmp/zdesk-desktop-${fixture##*.}.xml"
 if [[ "$mode" != lan ]]; then source scripts/lib/internet-waydroid.sh; fi
 fixture_start
 test_cleanup() {
@@ -54,27 +37,50 @@ test_cleanup() {
         fi
         "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-desktop-failure.png" || true
     fi
+    if [[ -n "$qr_path" ]]; then
+        close_pairing_picker || true
+        "${adb[@]}" shell rm -f "$qr_path" >/dev/null || true
+    fi
     "${adb[@]}" shell am force-stop "$package" >/dev/null 2>&1 || true
+    "${adb[@]}" shell rm -f "$guest_view" >/dev/null || true
     if [[ "$mode" != lan ]]; then internet_cleanup; fi
     fixture_cleanup
 }
 trap test_cleanup EXIT
 
 "${adb[@]}" install -r "$apk"
-"${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CERTIFICATE" >/dev/null
-for _ in {1..50}; do
-    if "${adb[@]}" exec-out cat "/sdcard/Android/data/$package/files/zdesk-test-device.cert" >"$fixture/client.cert" 2>/dev/null &&
-        grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"; then break; fi
-    sleep 0.1
-done
-grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"
-"${adb[@]}" shell rm "/sdcard/Android/data/$package/files/zdesk-test-device.cert"
-if [[ "$mode" == lan ]]; then
-    fixture_serve "$bridge"
-    profile="$(cat "$fixture/host.cert")"
+if [[ "$pair_qr" == 1 ]]; then
+    qr_name="ZDesk-pair-${fixture##*/}.png"
+    qr_path="/sdcard/Download/$qr_name"
+    target/debug/zdesk-host serve --bind "$bridge:0" --identity "$fixture/host.key" \
+        --pair control --pair-image "$fixture/$qr_name" --x11-display "$DISPLAY" \
+        --width "$fixture_width" --height "$fixture_height" --encoder software >"$fixture/host.log" 2>&1 &
+    fixture_host=$!
+    for _ in {1..60}; do
+        if grep -q 'Pairing QR image written' "$fixture/host.log"; then break; fi
+        kill -0 "$fixture_host"
+        sleep 0.1
+    done
+    test -s "$fixture/$qr_name"
+    fixture_address="$(sed -nE 's/.*address=([0-9.]+:[0-9]+).*/\1/p' "$fixture/host.log" | head -1)"
+    : "${fixture_address:?Pairing listener missing}"
+    "${adb[@]}" shell am start -S -W -f 0x10008000 -n "$activity" >/dev/null
 else
-    fixture_internet "$bridge" "${serial%:*}" "$mode"
-    profile="$(cat "$fixture/client.json")"
+    "${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CERTIFICATE" >/dev/null
+    for _ in {1..50}; do
+        if "${adb[@]}" exec-out cat "/sdcard/Android/data/$package/files/zdesk-test-device.cert" >"$fixture/client.cert" 2>/dev/null &&
+            grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"; then break; fi
+        sleep 0.1
+    done
+    grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"
+    "${adb[@]}" shell rm "/sdcard/Android/data/$package/files/zdesk-test-device.cert"
+    if [[ "$mode" == lan ]]; then
+        fixture_serve "$bridge"
+        profile="$(cat "$fixture/host.cert")"
+    else
+        fixture_internet "$bridge" "${serial%:*}" "$mode"
+        profile="$(cat "$fixture/client.json")"
+    fi
 fi
 if [[ "${ZDESK_WAYDROID_RECONNECT:-0}" == 1 && "$mode" == lan ]]; then
     printf 'Reconnect testing requires direct or relay mode\n' >&2
@@ -88,7 +94,9 @@ if [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 ]]; then
     grep -q 'text="Invalid connection link"' "$fixture/view.xml"
 fi
 for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
-    if [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 ]]; then
+    if [[ "$pair_qr" == 1 ]]; then
+        scan_pairing_qr "$fixture/$qr_name"
+    elif [[ "${ZDESK_TEST_LAN_LINK:-0}" == 1 ]]; then
         previous_sessions="$(grep -c 'WebRTC session established' "$fixture/host.log" || true)"
         "${adb[@]}" shell am start -S -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE \
             -d "$link" -p "$package"
@@ -111,6 +119,11 @@ for ((iteration=0; iteration<${ZDESK_WAYDROID_ITERATIONS:-1}; iteration++)); do
     if ! grep -q 'Surface rendering' "$fixture/android.log"; then
         cat "$fixture/android.log" "$fixture/host.log"
         exit 1
+    fi
+    if [[ "$pair_qr" == 1 ]]; then
+        grep -q 'a new ZDesk device was paired' "$fixture/host.log"
+        grep -q '"control":true' "$fixture/host.paired.json"
+        printf 'Waydroid selected a real QR image, paired a new device and rendered automatically\n'
     fi
     if [[ "$mode" != lan ]]; then
         grep -q "Session state=connected.*path=$mode" "$fixture/android.log"
@@ -208,6 +221,28 @@ PY
         read_ui
         grep -q 'content-desc="Remote desktop"' "$fixture/view.xml"
         ! grep -q 'text="Disconnect"' "$fixture/view.xml"
+        if [[ "${ZDESK_TEST_FULLSCREEN_IME:-0}" == 1 ]]; then
+            tap_ui content-desc 'Show keyboard'
+            for _ in {1..20}; do
+                "${adb[@]}" shell dumpsys input_method >"$fixture/ime.txt"
+                if grep -q 'mInputShown=true' "$fixture/ime.txt"; then break; fi
+                sleep 0.15
+            done
+            grep -q 'mInputShown=true' "$fixture/ime.txt"
+            "${adb[@]}" shell input keyevent KEYCODE_BACK
+            for _ in {1..20}; do
+                "${adb[@]}" shell dumpsys input_method >"$fixture/ime.txt"
+                if grep -q 'mInputShown=false' "$fixture/ime.txt"; then break; fi
+                sleep 0.15
+            done
+            grep -q 'mInputShown=false' "$fixture/ime.txt"
+            tap_ui content-desc Options
+            tap_ui text 'Touch gestures'
+            read_ui
+            grep -q 'Swipe with two fingers to scroll' "$fixture/view.xml"
+            "${adb[@]}" shell input keyevent KEYCODE_BACK
+            printf 'Waydroid opened the system keyboard in fullscreen and dismissed it with Back\n'
+        fi
         if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
             mkdir -p "$ZDESK_TEST_ARTIFACTS"
             "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-fullscreen.png"
@@ -247,4 +282,9 @@ PY
     grep -E 'Session state=connected|Surface rendering' "$fixture/android.log"
     printf 'Waydroid iteration %d delivered touch and keyboard input to Xvfb\n' "$((iteration + 1))"
 done
+if [[ "$pair_qr" == 1 ]]; then
+    "${adb[@]}" shell am start -S -W -f 0x10008000 -n "$activity" >/dev/null
+    forget_paired_host "$fixture_address"
+    printf 'Waydroid saved the paired host across app restart\n'
+fi
 grep -E 'capture running|session resources released' "$fixture/host.log"

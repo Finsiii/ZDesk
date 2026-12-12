@@ -12,7 +12,16 @@ ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 webrtc.workspace = true
+async-trait = "0.1"
+webrtc-util = "0.17.3"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

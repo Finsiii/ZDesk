@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -39,6 +40,8 @@ internal class WorkspaceTransfer private constructor(
     @Volatile private var disposed = false
 
     var uploaded = false
+        private set
+    var downloadedUri: Uri? = null
         private set
     val finished get() = phase == Phase.Done
     val cancellable get() = !cancelRequested && phase !in listOf(Phase.Finish, Phase.Cancel, Phase.Done)
@@ -191,16 +194,19 @@ internal class WorkspaceTransfer private constructor(
         if (!done) return
         if (digest.digest().hex() != hash) throw IOException("Wrong download digest")
         phase = Phase.Finish
-        publishDownload()
+        downloadedUri = publishDownload()
         phase = Phase.Done
         message = "Download verified and saved."
     }
 
-    private suspend fun publishDownload() {
+    private suspend fun publishDownload(): Uri {
         val tree = checkNotNull(downloadFolder)
         val resolver = context.contentResolver
         val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        val uri = DocumentsContract.createDocument(resolver, parent, "application/octet-stream", checkNotNull(downloadName))
+        val name = checkNotNull(downloadName)
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+            ?: "application/octet-stream"
+        val uri = DocumentsContract.createDocument(resolver, parent, mime, name)
             ?: throw IOException("Could not create the download")
         var complete = false
         try {
@@ -212,6 +218,7 @@ internal class WorkspaceTransfer private constructor(
         } finally {
             if (!complete) runCatching { DocumentsContract.deleteDocument(resolver, uri) }
         }
+        return uri
     }
 
     private suspend fun copyDownload(input: InputStream, output: OutputStream) {

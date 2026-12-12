@@ -20,14 +20,16 @@ use crate::{
 };
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-const ALPN: &[u8] = b"zdesk-lan/1";
+pub(crate) const ALPN: &[u8] = b"zdesk-lan/1";
 pub(crate) const WORKSPACE_ALPN: &[u8] = b"zdesk-workspace/1";
 
+#[derive(Clone)]
 pub struct Trust {
     pub certificate: CertificateDer<'static>,
     pub control: bool,
 }
 
+#[derive(Clone)]
 pub struct WorkspaceTrust {
     pub certificate: CertificateDer<'static>,
     pub access: WorkspaceAccess,
@@ -191,6 +193,15 @@ impl SignalingServer {
         stream: S,
     ) -> Result<(server::TlsStream<S>, SessionGrant)> {
         let tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await??;
+        let grant = self.session_grant(&tls)?;
+        Ok((tls, grant))
+    }
+
+    pub(crate) fn config(&self) -> Arc<ServerConfig> {
+        self.acceptor.config().clone()
+    }
+
+    pub(crate) fn session_grant<S>(&self, tls: &server::TlsStream<S>) -> Result<SessionGrant> {
         let connection = tls.get_ref().1;
         let leaf = connection
             .peer_certificates()
@@ -216,7 +227,7 @@ impl SignalingServer {
                 .context("unapproved workspace device certificate")?,
             _ => anyhow::bail!("invalid signaling protocol"),
         };
-        Ok((tls, grant))
+        Ok(grant)
     }
 }
 

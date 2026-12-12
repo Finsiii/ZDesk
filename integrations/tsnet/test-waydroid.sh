@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+umask 077
+serial="${1:?Pass the Waydroid ADB serial}"
+apk="${2:-clients/android/app/build/outputs/apk/debug/app-debug.apk}"
+adb=(adb -s "$serial")
+package=com.zerobits.zdesk
+activity="$package/.MainActivity"
+export ZDESK_TEST_DISPLAY="${ZDESK_TEST_DISPLAY:-:178}"
+export ZDESK_TSNET_LIBRARY="$PWD/target/tsnet/libzdesk_tsnet.so"
+export NO_COLOR=1
+pair_qr="${ZDESK_TEST_PAIR_QR:-0}"
+
+"${adb[@]}" shell getprop ro.product.device | grep -iq waydroid
+source scripts/lib/isolated-x11.sh
+source scripts/lib/waydroid-device-ui.sh
+coordinator=
+app_started=false
+guest_view="/data/local/tmp/zdesk-tsnet-${fixture##*.}.xml"
+external="/sdcard/Android/data/$package/files"
+qr_name="ZDesk-overlay-pair-${fixture##*.}.png"
+qr_path="/sdcard/Download/$qr_name"
+reversed=()
+cleanup() {
+    trap - ERR
+    if "$app_started"; then
+        if [[ "$pair_qr" == 1 ]]; then close_pairing_picker || true; fi
+        timeout 8 "${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CLEAR_TSNET_FIXTURE" >/dev/null 2>&1 || true
+        timeout 4 "${adb[@]}" shell rm -f "$guest_view" || true
+        timeout 4 "${adb[@]}" shell rm -f "$external/zdesk-tsnet-fixture.json" "$external/zdesk-tsnet-fixture.cert" || true
+        if [[ "$pair_qr" == 1 ]]; then timeout 4 "${adb[@]}" shell rm -f "$qr_path" || true; fi
+    fi
+    for port in "${reversed[@]}"; do timeout 4 "${adb[@]}" reverse --remove "tcp:$port" || true; done
+    if [[ -n "$coordinator" ]]; then kill "$coordinator" 2>/dev/null || true; wait "$coordinator" 2>/dev/null || true; fi
+    fixture_cleanup
+}
+trap cleanup EXIT
+set -E
+trap 'tail -30 "$fixture/host.log" "$fixture/android.log" 2>/dev/null || true' ERR
+fixture_start
+"${adb[@]}" install -r "$apk"
+app_started=true
+"${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CLEAR_TSNET_FIXTURE" >/dev/null
+"${adb[@]}" shell rm -f "$external/zdesk-tsnet-fixture.json" "$external/zdesk-tsnet-fixture.cert"
+
+target/tsnet/zdesk-tsnet-fixture -config-dir "$fixture" >"$fixture/control.log" 2>&1 &
+coordinator=$!
+for _ in {1..100}; do
+    if grep -q 'fixture ready' "$fixture/control.log"; then break; fi
+    kill -0 "$coordinator"
+    sleep 0.1
+done
+grep -q 'fixture ready' "$fixture/control.log"
+for port in $(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["control"], p["derp"])' "$fixture/ports.json"); do
+    "${adb[@]}" reverse --no-rebind "tcp:$port" "tcp:$port"
+    reversed+=("$port")
+done
+python3 - "$fixture" <<'PY'
+import json
+import sys
+from pathlib import Path
+folder = Path(sys.argv[1])
+for role, name in (("host", "tailscale.json"), ("client", "zdesk-tsnet-fixture.json")):
+    data = json.loads((folder / f"{role}.json").read_text())
+    del data["state_dir"]
+    with (folder / name).open("x") as output:
+        json.dump(data, output)
+PY
+"${adb[@]}" shell mkdir -p "$external"
+"${adb[@]}" push "$fixture/zdesk-tsnet-fixture.json" "$external/zdesk-tsnet-fixture.json"
+"${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CERTIFICATE" --ez tailscaleFixture true >/dev/null
+for _ in {1..60}; do
+    if "${adb[@]}" exec-out cat "$external/zdesk-tsnet-fixture.cert" >"$fixture/client.cert" 2>/dev/null &&
+        grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"; then break; fi
+    sleep 0.1
+done
+"${adb[@]}" shell rm -f "$external/zdesk-tsnet-fixture.json" "$external/zdesk-tsnet-fixture.cert"
+grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"
+
+if [[ "$pair_qr" == 1 ]]; then
+    mkdir "$fixture/shared"
+    printf 'Scoped workspace fixture\n' >"$fixture/shared/demo.txt"
+    grants=(--pair control --pair-tailnet --pair-image "$fixture/$qr_name"
+        --pair-workspace metrics,terminal,files-read --file-root "$fixture/shared")
+else
+    grants=(--controller "$fixture/client.cert" --metrics "$fixture/client.cert")
+fi
+TS_DEBUG_ALWAYS_USE_DERP=true target/debug/zdesk-host serve --tailscale-config "$fixture/tailscale.json" \
+    --identity "$fixture/host.key" "${grants[@]}" \
+    --x11-display "$DISPLAY" --width "$fixture_width" --height "$fixture_height" --encoder software \
+    >"$fixture/host.log" 2>&1 &
+fixture_host=$!
+address=
+for _ in {1..180}; do
+    address="$(sed -nE '/ZDesk Tailscale listener ready/s/.*address=([0-9.]+:[0-9]+).*/\1/p' "$fixture/host.log" | head -1)"
+    if [[ -n "$address" ]]; then break; fi
+    kill -0 "$fixture_host"
+    sleep 0.1
+done
+: "${address:?No Tailscale listener}"
+certificate="$(cat "$fixture/host.cert")"
+if [[ "$pair_qr" == 1 ]]; then
+    for _ in {1..60}; do
+        if grep -q 'Pairing QR image written' "$fixture/host.log"; then break; fi
+        kill -0 "$fixture_host"
+        sleep 0.1
+    done
+    "${adb[@]}" shell am start -S -W -f 0x10008000 -n "$activity" \
+        -a "$package.DEBUG_CONNECT" --ez tailscaleFixture true >/dev/null
+    scan_pairing_qr "$fixture/$qr_name"
+else
+    "${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CONNECT" \
+        --es address "$address" --es hostCertificate "$certificate" --ei provider 5 --ez tailscaleFixture true >/dev/null
+fi
+pid="$("${adb[@]}" shell pidof "$package" | tr -d '\r')"
+for _ in {1..110}; do
+    "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I AndroidRuntime:E >"$fixture/android.log"
+    if grep -q 'Surface rendering' "$fixture/android.log"; then break; fi
+    if grep -Eq 'Session state=failed|FATAL EXCEPTION' "$fixture/android.log"; then break; fi
+    sleep 0.3
+done
+grep 'Session state=connected.*path=tailscale' "$fixture/android.log"
+grep 'Surface rendering' "$fixture/android.log"
+if [[ "$pair_qr" == 1 ]]; then
+    grep -q 'a new ZDesk device was paired over Tailscale' "$fixture/host.log"
+    grep -q '"control":true' "$fixture/host.paired.json"
+    printf 'Waydroid scanned a real QR and opened the embedded Tailscale session automatically\n'
+fi
+if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+    mkdir -p "$ZDESK_TEST_ARTIFACTS"
+    "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-tailscale-desktop.png"
+fi
+if [[ "$pair_qr" == 1 ]]; then tap_ui content-desc 'Remote desktop'; fi
+"${adb[@]}" shell input keyevent KEYCODE_Z KEYCODE_ENTER
+for _ in {1..50}; do
+    if [[ -f "$fixture/received" ]] && grep -qx z "$fixture/received"; then break; fi
+    sleep 0.1
+done
+grep -qx z "$fixture/received"
+if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
+    read_ui
+    before="$(sed -nE 's/.* ([0-9]+) rendered".*/\1/p' "$fixture/view.xml")"
+    [[ "$before" =~ ^[0-9]+$ ]]
+    sleep "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
+    read_ui
+    after="$(sed -nE 's/.* ([0-9]+) rendered".*/\1/p' "$fixture/view.xml")"
+    [[ "$after" =~ ^[0-9]+$ ]]
+    (( after > before ))
+    "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
+    ! grep -qE 'Session state=(reconnecting|failed)' "$fixture/android.log"
+    printf 'Waydroid rendered %d more frames over Tailscale during the hold\n' "$((after - before))"
+fi
+"${adb[@]}" shell input keyevent KEYCODE_HOME
+for _ in {1..50}; do
+    if grep -q 'session resources released' "$fixture/host.log"; then break; fi
+    sleep 0.1
+done
+grep -q 'session resources released' "$fixture/host.log"
+if [[ "$pair_qr" == 1 ]]; then
+    "${adb[@]}" shell am start -S -W -f 0x10008000 -n "$activity" \
+        -a "$package.DEBUG_CONNECT" --ez tailscaleFixture true >/dev/null
+    forget_paired_host "$address"
+fi
+"${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_WORKSPACE" \
+    --es address "$address" --es hostCertificate "$certificate" --ei provider 5 --ez tailscaleFixture true >/dev/null
+for _ in {1..15}; do
+    if timeout 8 "${adb[@]}" shell uiautomator dump "$guest_view" >/dev/null &&
+        "${adb[@]}" exec-out cat "$guest_view" >"$fixture/view.xml" &&
+        grep -Fq 'GiB' "$fixture/view.xml" && grep -Fq 'Tailscale · DERP relay · No video' "$fixture/view.xml"; then break; fi
+done
+"${adb[@]}" shell rm -f "$guest_view"
+grep -Fq 'GiB' "$fixture/view.xml"
+grep -Fq 'Tailscale · DERP relay · No video' "$fixture/view.xml"
+if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
+    "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-tailscale-workspace.png"
+fi
+if [[ "$pair_qr" == 1 ]]; then
+    tap_ui text Files
+    for _ in {1..8}; do
+        read_ui
+        if grep -Fq 'demo.txt' "$fixture/view.xml"; then break; fi
+    done
+    grep -Fq 'demo.txt' "$fixture/view.xml"
+    ! grep -Fq 'text="Upload"' "$fixture/view.xml"
+    tap_ui text Terminal
+    tap_ui text 'Open terminal'
+    tap_ui text 'Terminal input'
+    "${adb[@]}" shell 'input text "echo%sZDESK-PAIR-\$((80+1))"'
+    "${adb[@]}" shell input keyevent KEYCODE_ENTER
+    for _ in {1..10}; do
+        read_ui
+        if grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"; then break; fi
+    done
+    grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"
+    printf 'Waydroid opened read-only Files and Terminal using only the QR grants\n'
+fi
+printf 'Waydroid Tailscale rendered desktop video, delivered input, and displayed DERP Zero Video metrics\n'
