@@ -140,6 +140,26 @@ pub unsafe extern "C" fn zdesk_frame(
     capacity: usize,
     wait_ms: u32,
 ) -> i64 {
+    unsafe { read_frame(handle, out, capacity, wait_ms, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zdesk_timed_frame(
+    handle: i64,
+    out: *mut u8,
+    capacity: usize,
+    wait_ms: u32,
+) -> i64 {
+    unsafe { read_frame(handle, out, capacity, wait_ms, true) }
+}
+
+unsafe fn read_frame(
+    handle: i64,
+    out: *mut u8,
+    capacity: usize,
+    wait_ms: u32,
+    synchronized: bool,
+) -> i64 {
     let Some(session) = session::get(handle) else {
         return -1;
     };
@@ -148,7 +168,7 @@ pub unsafe extern "C" fn zdesk_frame(
     }
     // The caller owns this writable buffer exclusively for the duration of the call.
     let output = unsafe { slice::from_raw_parts_mut(out, capacity) };
-    session.frame(output, wait_ms)
+    session.frame(output, wait_ms, synchronized)
 }
 
 #[unsafe(no_mangle)]
@@ -173,6 +193,26 @@ pub unsafe extern "C" fn zdesk_timed_audio(
     capacity: usize,
     wait_ms: u32,
 ) -> i64 {
+    unsafe { read_audio(handle, out, capacity, wait_ms, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zdesk_synchronized_audio(
+    handle: i64,
+    out: *mut u8,
+    capacity: usize,
+    wait_ms: u32,
+) -> i64 {
+    unsafe { read_audio(handle, out, capacity, wait_ms, true) }
+}
+
+unsafe fn read_audio(
+    handle: i64,
+    out: *mut u8,
+    capacity: usize,
+    wait_ms: u32,
+    synchronized: bool,
+) -> i64 {
     let Some(session) = session::get(handle) else {
         return -1;
     };
@@ -181,7 +221,12 @@ pub unsafe extern "C" fn zdesk_timed_audio(
     }
     // The caller owns the writable packet buffer for the duration of the call.
     let output = unsafe { slice::from_raw_parts_mut(out, capacity) };
-    session.audio_packet(output, wait_ms)
+    session.audio_packet(output, wait_ms, synchronized)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zdesk_playout_delay(handle: i64, capture_us: u64) -> u32 {
+    session::get(handle).map_or(0, |session| session.playout_delay_us(capture_us))
 }
 
 #[unsafe(no_mangle)]

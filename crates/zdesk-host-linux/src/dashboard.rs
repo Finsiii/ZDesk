@@ -19,7 +19,10 @@ use tokio::{
 };
 use zdesk_core::{pairing::PairingHost, rtc::WorkspaceAccess};
 
-use crate::pairing::{Access, Invite, encode_png};
+use crate::{
+    handoff::Handoff,
+    pairing::{Access, Invite, encode_png},
+};
 
 const MAX_REQUEST: u64 = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -38,6 +41,9 @@ enum Request {
     Revoke {
         id: String,
     },
+    Handoff {
+        id: String,
+    },
 }
 
 pub(super) struct Control {
@@ -48,6 +54,7 @@ pub(super) struct Control {
     tailnet_account: Option<String>,
     pairing: Arc<PairingHost>,
     session: Arc<Semaphore>,
+    handoff: Arc<Handoff>,
 }
 
 impl Control {
@@ -58,6 +65,7 @@ impl Control {
         tailnet_account: Option<String>,
         pairing: Arc<PairingHost>,
         session: Arc<Semaphore>,
+        handoff: Arc<Handoff>,
     ) -> Result<Self> {
         let parent = socket
             .parent()
@@ -85,6 +93,7 @@ impl Control {
             tailnet_account,
             pairing,
             session,
+            handoff,
         })
     }
 
@@ -139,6 +148,10 @@ impl Control {
                 self.pairing.revoke(&id)?;
                 self.status()
             }
+            Request::Handoff { id } => {
+                self.handoff.approve(&id)?;
+                self.status()
+            }
             Request::Pair {
                 control,
                 metrics,
@@ -184,6 +197,7 @@ impl Control {
             "paired": devices.len(),
             "devices": devices,
             "in_use": self.session.available_permits() == 0,
+            "handoff_device": self.handoff.candidate(),
             "invitation_seconds": invitation.map_or(0, |time| time.as_millis().div_ceil(1000)),
             "file_root": self.invite.file_scope,
         }))

@@ -45,7 +45,7 @@ use super::{
     VIDEO_CLOCK_RATE, codec, lease::Lease, opus, sdp_has_opus, video::MAX_ACCESS_UNIT,
 };
 
-const RTP_MTU: usize = 1200;
+const RTP_MTU: usize = 1184;
 const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
 
 pub struct HostSession {
@@ -279,6 +279,15 @@ impl HostSession {
     }
 
     pub async fn send_frame(&mut self, encoded: Bytes, since_previous: Duration) -> Result<()> {
+        self.send_frame_at(encoded, since_previous, None).await
+    }
+
+    pub async fn send_frame_at(
+        &mut self,
+        encoded: Bytes,
+        since_previous: Duration,
+        capture_us: Option<u64>,
+    ) -> Result<()> {
         ensure!(
             encoded.len() <= MAX_ACCESS_UNIT,
             "encoded frame exceeds limit"
@@ -295,8 +304,17 @@ impl HostSession {
             } else {
                 self.fractional_ticks = Some(0);
             }
+            let extension = capture_us.and_then(super::media_clock::extension);
             for packet in self.packetizer.packetize(&encoded, 0)? {
-                self.track.write_rtp(&packet).await?;
+                if packet.header.marker
+                    && let Some(extension) = &extension
+                {
+                    self.track
+                        .write_rtp_with_extensions(&packet, std::slice::from_ref(extension))
+                        .await?;
+                } else {
+                    self.track.write_rtp(&packet).await?;
+                }
             }
             Ok(())
         })
@@ -318,20 +336,33 @@ impl HostSession {
     }
 
     pub async fn send_audio_with_gap(&self, encoded: Bytes, skipped: u16) -> Result<()> {
+        self.send_audio_at(encoded, skipped, None).await
+    }
+
+    pub async fn send_audio_at(
+        &self,
+        encoded: Bytes,
+        skipped: u16,
+        capture_us: Option<u64>,
+    ) -> Result<()> {
         ensure!(skipped <= 250, "invalid Opus send gap");
         ensure!(
             (1..=MAX_OPUS_BYTES).contains(&encoded.len()),
             "invalid Opus payload length"
         );
         let track = self.audio.as_ref().context("audio is not negotiated")?;
+        let extension = capture_us.and_then(super::media_clock::extension);
         timeout(
             Duration::from_secs(1),
-            track.write_sample(&Sample {
-                data: encoded,
-                duration: Duration::from_millis(20),
-                prev_dropped_packets: skipped,
-                ..Default::default()
-            }),
+            track.write_sample_with_extensions(
+                &Sample {
+                    data: encoded,
+                    duration: Duration::from_millis(20),
+                    prev_dropped_packets: skipped,
+                    ..Default::default()
+                },
+                extension.as_slice(),
+            ),
         )
         .await
         .context("Opus RTP send stalled")??;

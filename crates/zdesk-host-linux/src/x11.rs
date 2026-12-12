@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -171,15 +171,29 @@ pub fn select_monitor(display: &str, name: &str) -> Result<Monitor> {
 
 fn verify_monitor(connection: &RustConnection, root: Window, monitor: &Monitor) -> Result<()> {
     let geometry = connection.get_geometry(root)?.reply()?;
-    monitor.region.validate(geometry.width, geometry.height)?;
-    ensure!(
-        randr_monitors(connection, root)?
+    if monitor
+        .region
+        .validate(geometry.width, geometry.height)
+        .is_err()
+        || !randr_monitors(connection, root)?
             .into_iter()
-            .any(|entry| entry.name == monitor.atom && Region::from(&entry) == monitor.region),
-        "X11 monitor moved or disconnected; reconnect to select it again"
-    );
+            .any(|entry| entry.name == monitor.atom && Region::from(&entry) == monitor.region)
+    {
+        return Err(MonitorUnavailable.into());
+    }
     Ok(())
 }
+
+#[derive(Debug)]
+pub(super) struct MonitorUnavailable;
+
+impl fmt::Display for MonitorUnavailable {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output.write_str("the authorized X11 monitor or its original geometry is unavailable")
+    }
+}
+
+impl std::error::Error for MonitorUnavailable {}
 
 fn subscribe_monitor(connection: &RustConnection, root: Window, monitor: &Monitor) -> Result<()> {
     connection
@@ -450,13 +464,20 @@ mod tests {
         assert!(Region { x: -1, ..region }.validate(960, 540).is_err());
     }
 
-    #[test]
+    #[tokio::test]
     #[ignore = "run through scripts/test-x11-monitor.sh"]
-    fn isolated_x11_monitor_capture_and_input() -> Result<()> {
+    async fn isolated_x11_monitor_capture_and_input() -> Result<()> {
         use gstreamer::{self as gst, prelude::*};
         use gstreamer_app::AppSink;
         use gstreamer_video::{VideoFrameExt, VideoFrameRef, VideoInfo};
+        use std::time::Duration;
+        use tokio::{net::TcpListener, sync::watch, time::timeout};
         use x11rb::protocol::xproto::{CreateWindowAux, KeyButMask, WindowClass};
+        use zdesk_core::{
+            identity::Identity,
+            rtc::{ClientSession, HostSession},
+            signaling::{SignalingServer, Trust},
+        };
 
         let display = std::env::var("ZDESK_ISOLATED_MONITOR_DISPLAY")?;
         let (connection, screen) = connect(&display)?;
@@ -603,11 +624,68 @@ mod tests {
         watch.check()?;
         input.apply(Input::Move { x: 32768, y: 32768 })?;
 
+        let host_identity = Identity::generate()?;
+        let client_identity = Identity::generate()?;
+        let server = SignalingServer::new(
+            &host_identity,
+            vec![Trust {
+                certificate: client_identity.certificate(),
+                control: true,
+            }],
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let backend = crate::Backend::X11 {
+            display,
+            monitor: Some(monitor.name.clone()),
+        };
+        let settings = crate::media::Settings {
+            format,
+            bitrate: 1000,
+            encoder: crate::media::Encoder::Software,
+            profile: crate::policy::Profile::Fixed,
+        };
+        let (stop, stopped) = watch::channel(false);
+        let host = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let (tls, control) = server.accept(socket).await?;
+            let session = HostSession::accept(tls, format, control).await?;
+            crate::stream(session, backend, settings, control, None, stopped).await
+        });
+        let mut client =
+            ClientSession::connect(address, &client_identity, host_identity.certificate()).await?;
+        let deadline = Duration::from_secs(6);
+        let initial = timeout(deadline, client.next_frame()).await??;
+        let original = randr_monitors(&connection, root)?
+            .into_iter()
+            .find(|entry| entry.name == monitor.atom)
+            .context("missing selected monitor")?;
         connection
             .randr_delete_monitor(root, monitor.atom)?
             .check()?;
-        assert!(watch.check().is_err());
-        assert!(input.apply(Input::Move { x: 32768, y: 32768 }).is_err());
+        assert!(watch.check().unwrap_err().is::<MonitorUnavailable>());
+        assert!(
+            input
+                .apply(Input::Move { x: 32768, y: 32768 })
+                .unwrap_err()
+                .is::<MonitorUnavailable>()
+        );
+        timeout(deadline, async {
+            while let Ok(frame) = timeout(Duration::from_millis(400), client.next_frame()).await {
+                frame?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        connection.randr_set_monitor(root, original)?.check()?;
+        let frame = timeout(deadline, client.next_frame()).await??;
+        assert!(!frame.encoded.is_empty());
+        assert!(frame.keyframe && frame.presentation_us > initial.presentation_us + 400_000);
+        client
+            .send_input(Input::Move { x: 32768, y: 32768 })
+            .await?;
+        stop.send_replace(true);
+        timeout(deadline, host).await???;
         Ok(())
     }
 }

@@ -24,6 +24,7 @@ internal object NativeCore {
     @JvmStatic external fun input(handle: Long, kind: Int, a: Int, b: Int): Boolean
     @JvmStatic external fun frame(handle: Long, buffer: ByteBuffer, waitMs: Int): Long
     @JvmStatic external fun audio(handle: Long, buffer: ByteBuffer, waitMs: Int): Long
+    @JvmStatic external fun playoutDelay(handle: Long, captureUs: Long): Int
     @JvmStatic external fun close(handle: Long)
     @JvmStatic external fun openWindow(surface: Surface, width: Int, height: Int): Long
     @JvmStatic external fun closeWindow(handle: Long)

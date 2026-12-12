@@ -18,19 +18,23 @@ void feedAudio(std::stop_token stop, GstAppSrc *source, int64_t handle) {
     uint64_t firstPacketUs = 0;
     GstClockTime firstPlayout = GST_CLOCK_TIME_NONE;
     while (!stop.stop_requested()) {
-        const auto packet = zdesk_timed_audio(handle, encoded.data(), encoded.size(), 40);
+        const auto packet = zdesk_synchronized_audio(handle, encoded.data(), encoded.size(), 40);
         if (packet < 0 || stop.stop_requested()) break;
         if (packet == 0) continue;
         const auto size = uint64_t(packet) & audioLengthMask;
         if (!size || size > encoded.size()) break;
-        const auto timeUs = uint64_t(packet) >> 11;
+        const auto metadata = uint64_t(packet);
+        const auto timeUs = (metadata & ~zdeskCaptureTime) >> 11;
         const auto running = gst_element_get_current_running_time(GST_ELEMENT(source));
         const auto now = GST_CLOCK_TIME_IS_VALID(running) ? running : 0;
         auto playback = GST_CLOCK_TIME_NONE;
-        if (GST_CLOCK_TIME_IS_VALID(firstPlayout) && timeUs >= firstPacketUs)
+        const bool synchronized = (metadata & zdeskCaptureTime) != 0;
+        if (synchronized)
+            playback = now + zdesk_playout_delay(handle, timeUs) * GST_USECOND;
+        else if (GST_CLOCK_TIME_IS_VALID(firstPlayout) && timeUs >= firstPacketUs)
             playback = firstPlayout + (timeUs - firstPacketUs) * GST_USECOND;
-        const bool reset = !GST_CLOCK_TIME_IS_VALID(playback)
-            || playback > now + maxPlayoutOffset || now > playback + maxPlayoutOffset;
+        const bool reset = !synchronized && (!GST_CLOCK_TIME_IS_VALID(playback)
+            || playback > now + maxPlayoutOffset || now > playback + maxPlayoutOffset);
         if (reset) {
             firstPacketUs = timeUs;
             firstPlayout = now + startupBuffer;

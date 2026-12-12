@@ -379,7 +379,7 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_frame(
     }
     // The decoder thread owns this direct buffer until the JNI call returns.
     let destination = unsafe { std::slice::from_raw_parts_mut(address, capacity) };
-    session.frame(destination, wait_ms.max(0) as u32)
+    session.frame(destination, wait_ms.max(0) as u32, true)
 }
 
 #[unsafe(no_mangle)]
@@ -404,7 +404,19 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_audio(
     }
     // The audio thread owns this direct buffer until the JNI call returns.
     let destination = unsafe { std::slice::from_raw_parts_mut(address, capacity) };
-    session.audio_packet(destination, wait_ms.max(0) as u32)
+    session.audio_packet(destination, wait_ms.max(0) as u32, true)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_playoutDelay(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    capture_us: jlong,
+) -> jint {
+    session::get(handle).map_or(0, |session| {
+        session.playout_delay_us(capture_us as u64) as jint
+    })
 }
 
 #[unsafe(no_mangle)]

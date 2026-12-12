@@ -41,6 +41,7 @@ use super::{
 pub struct AudioPacket {
     pub encoded: Bytes,
     pub presentation_us: u64,
+    pub capture_us: Option<u64>,
 }
 
 pub struct ClientSession {
@@ -172,7 +173,7 @@ impl ClientSession {
         let connection = Arc::downgrade(&peer.connection);
         let mut track_seen = false;
         let mut audio_seen = false;
-        peer.on_track(Box::new(move |track, _, _| {
+        peer.on_track(Box::new(move |track, receiver, _| {
             let capability = track.codec().capability;
             if capability.mime_type.eq_ignore_ascii_case("audio/opus") {
                 if !audio_seen
@@ -180,7 +181,11 @@ impl ClientSession {
                     && capability.channels == 2
                 {
                     audio_seen = true;
-                    tokio::spawn(receive_audio(track, audio_tx.clone()));
+                    let output = audio_tx.clone();
+                    tokio::spawn(async move {
+                        let id = super::media_clock::extension_id(&receiver.get_parameters().await);
+                        receive_audio(track, output, id).await;
+                    });
                 }
                 return Box::pin(async {});
             }
@@ -194,6 +199,7 @@ impl ClientSession {
             let frames = frame_tx.clone();
             let connection = connection.clone();
             tokio::spawn(async move {
+                let id = super::media_clock::extension_id(&receiver.get_parameters().await);
                 let mut assembly = Assembly::default();
                 let mut reorder = Reorder::default();
                 let mut last_request: Option<Instant> = None;
@@ -214,10 +220,12 @@ impl ClientSession {
                     }
                     let now = Instant::now();
                     while let Some(packet) = reorder.pop(now) {
-                        if let Some(frame) = assembly.push(packet)
-                            && frames.try_send(frame).is_err()
-                        {
-                            assembly.discard_until_keyframe();
+                        let capture = super::media_clock::capture_us(&packet.header, id);
+                        if let Some(mut frame) = assembly.push(packet) {
+                            frame.capture_us = capture;
+                            if frames.try_send(frame).is_err() {
+                                assembly.discard_until_keyframe();
+                            }
                         }
                     }
                     if assembly.needs_keyframe()
@@ -383,7 +391,11 @@ impl AudioTimeline {
     }
 }
 
-async fn receive_audio(track: Arc<TrackRemote>, output: mpsc::Sender<AudioPacket>) {
+async fn receive_audio(
+    track: Arc<TrackRemote>,
+    output: mpsc::Sender<AudioPacket>,
+    extension: Option<u8>,
+) {
     let mut clock = AudioTimeline::default();
     loop {
         let packet = tokio::select! {
@@ -402,6 +414,7 @@ async fn receive_audio(track: Arc<TrackRemote>, output: mpsc::Sender<AudioPacket
             let _ = output.try_send(AudioPacket {
                 encoded: packet.payload,
                 presentation_us,
+                capture_us: super::media_clock::capture_us(&packet.header, extension),
             });
         }
     }

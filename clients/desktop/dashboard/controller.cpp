@@ -257,6 +257,11 @@ void DashboardController::revoke(const QString &id) {
     request({{"op", "revoke"}, {"id", id}});
 }
 
+void DashboardController::handoff(const QString &id) {
+    if (m_state != "online" || !m_inUse || id.isEmpty() || id != m_handoffDevice) return;
+    request({{"op", "handoff"}, {"id", id}});
+}
+
 void DashboardController::request(const QJsonObject &command) {
     const auto op = command.value("op").toString();
     if (!m_pending.isEmpty()) {
@@ -306,6 +311,7 @@ void DashboardController::readResponse() {
     m_paired = reply.value("paired").toInt();
     m_devices = reply.value("devices").toArray().toVariantList();
     m_inUse = reply.value("in_use").toBool();
+    m_handoffDevice = reply.value("handoff_device").toString();
     m_remaining = reply.value("invitation_seconds").toInt();
     if (op == "pair") m_qr = "data:image/png;base64," + reply.value("qr").toString();
     if (m_remaining == 0) m_qr.clear();
@@ -316,6 +322,7 @@ void DashboardController::readResponse() {
     else if (op == "cancel") setMessage(tr("Pairing invitation canceled."));
     else if (op == "pair") setMessage({});
     else if (op == "revoke") setMessage(tr("Pairing removed."), false, Devices);
+    else if (op == "handoff") setMessage(tr("The waiting device can take over."));
     else emit changed();
 }
 
@@ -331,6 +338,7 @@ void DashboardController::unavailable() {
     m_address.clear();
     m_fileRoot.clear();
     m_inUse = false;
+    m_handoffDevice.clear();
     m_paired = 0;
     m_devices.clear();
     m_qr.clear();

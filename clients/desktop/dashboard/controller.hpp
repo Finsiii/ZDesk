@@ -19,6 +19,7 @@ class DashboardController final : public QObject {
     Q_PROPERTY(int paired READ paired NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(bool inUse READ inUse NOTIFY changed)
+    Q_PROPERTY(QString handoffDevice READ handoffDevice NOTIFY changed)
     Q_PROPERTY(QString qr READ qr NOTIFY changed)
     Q_PROPERTY(int remaining READ remaining NOTIFY changed)
     Q_PROPERTY(QString auth READ auth NOTIFY changed)
@@ -43,6 +44,7 @@ public:
     int paired() const { return m_paired; }
     QVariantList devices() const { return m_devices; }
     bool inUse() const { return m_inUse; }
+    QString handoffDevice() const { return m_handoffDevice; }
     QString qr() const { return m_qr; }
     int remaining() const { return m_remaining; }
     QString auth() const;
@@ -65,6 +67,7 @@ public:
     Q_INVOKABLE void pair(bool control, bool metrics, bool files, bool terminal);
     Q_INVOKABLE void cancelPairing();
     Q_INVOKABLE void revoke(const QString &id);
+    Q_INVOKABLE void handoff(const QString &id);
     Q_INVOKABLE void signIn();
     Q_INVOKABLE void addAccount(const QString &name, const QString &key, bool keyMode);
     Q_INVOKABLE void useAccount(const QString &account);
@@ -108,6 +111,7 @@ private:
     QString m_scope;
     QString m_address;
     QString m_fileRoot;
+    QString m_handoffDevice;
     QString m_qr;
     QString m_message;
     QString m_pending;

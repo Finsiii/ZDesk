@@ -429,6 +429,25 @@ ApplicationWindow {
                             }
                         }
 
+                        Group {
+                            visible: host.handoffDevice.length > 0
+                            implicitHeight: handoffControls.implicitHeight + 34
+                            RowLayout {
+                                id: handoffControls
+                                x: 17; y: 17
+                                width: parent.width - 34
+                                Heading {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Device %1 is waiting").arg(host.handoffDevice.slice(0, 8))
+                                }
+                                Action {
+                                    text: qsTr("Hand off")
+                                    primary: true
+                                    onClicked: host.handoff(host.handoffDevice)
+                                }
+                            }
+                        }
+
                         GridLayout {
                             Layout.fillWidth: true
                             columns: width >= 720 ? 2 : 1

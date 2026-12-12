@@ -55,6 +55,7 @@ impl Reorder {
 pub struct Frame {
     pub encoded: Bytes,
     pub presentation_us: u64,
+    pub capture_us: Option<u64>,
     pub keyframe: bool,
 }
 
@@ -146,6 +147,7 @@ impl Assembly {
         Some(Frame {
             encoded: self.data.split().freeze(),
             presentation_us: self.time_ticks * 100 / 9,
+            capture_us: None,
             keyframe,
         })
     }

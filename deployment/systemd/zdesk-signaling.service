@@ -1,0 +1,26 @@
+[Unit]
+Description=ZDesk rendezvous broker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=zdesk-signaling
+Group=zdesk-signaling
+Environment=ZDESK_RENDEZVOUS_BIND=0.0.0.0:47951
+EnvironmentFile=-/etc/zdesk/rendezvous.env
+LoadCredential=identity:/etc/zdesk/rendezvous.key
+ExecStart=/usr/local/bin/zdesk-signaling --allow-public-bind --bind ${ZDESK_RENDEZVOUS_BIND} --identity ${CREDENTIALS_DIRECTORY}/identity --routes /etc/zdesk/routes.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

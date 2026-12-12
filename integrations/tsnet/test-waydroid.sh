@@ -13,7 +13,13 @@ export NO_COLOR=1
 pair_qr="${ZDESK_TEST_PAIR_QR:-0}"
 host_outage="${ZDESK_TEST_TAILSCALE_HOST_OUTAGE:-0}"
 
-"${adb[@]}" shell getprop ro.product.device | grep -iq waydroid
+if [[ "${ZDESK_TEST_PHYSICAL_ANDROID:-0}" == 1 ]]; then
+    "${adb[@]}" get-devpath | grep -q '^usb:'
+    device_label="Physical Android"
+else
+    "${adb[@]}" shell getprop ro.product.device | grep -iq waydroid
+    device_label=Waydroid
+fi
 source scripts/lib/isolated-x11.sh
 source scripts/lib/waydroid-device-ui.sh
 coordinator=
@@ -91,6 +97,9 @@ if [[ "$pair_qr" == 1 ]]; then
 else
     grants=(--controller "$fixture/client.cert" --metrics "$fixture/client.cert")
 fi
+if [[ -n "${ZDESK_TEST_AUDIO_SOURCE:-}" ]]; then
+    grants+=(--audio-source "$ZDESK_TEST_AUDIO_SOURCE" --audio-listener "$fixture/client.cert")
+fi
 launch_host() {
     local logfile="$1"
     shift
@@ -138,6 +147,15 @@ for _ in {1..110}; do
 done
 grep 'Session state=connected.*path=tailscale' "$fixture/android.log"
 grep 'Surface rendering' "$fixture/android.log"
+if [[ -n "${ZDESK_TEST_AUDIO_SOURCE:-}" ]]; then
+    for _ in {1..60}; do
+        "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
+        if grep -q 'Audio playback started' "$fixture/android.log"; then break; fi
+        sleep .1
+    done
+    grep 'Audio playback started' "$fixture/android.log"
+    grep 'System audio running' "$fixture/host.log"
+fi
 if [[ "$pair_qr" == 1 ]]; then
     grep -q 'a new ZDesk device was paired over Tailscale' "$fixture/host.log"
     grep -q '"control":true' "$fixture/host.paired.json"
@@ -202,7 +220,7 @@ if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
     done
     grep -E 'Session state=connected.*generation=[2-9][0-9]*' "$fixture/android.log"
     ! grep -q 'Session state=failed' "$fixture/android.log"
-    printf 'Waydroid recovered when the host resumed without a new pairing\n'
+    printf '%s recovered when the host resumed without a new pairing\n' "$device_label"
 fi
 "${adb[@]}" shell input keyevent KEYCODE_HOME
 for _ in {1..50}; do
@@ -293,4 +311,4 @@ if [[ "$pair_qr" == 1 ]]; then
     fi
     printf 'Waydroid opened read-only Files and Terminal using only the QR grants\n'
 fi
-printf 'Waydroid Tailscale rendered desktop video, delivered input, and displayed DERP Zero Video metrics\n'
+printf '%s rendered Tailscale desktop video, delivered input, and displayed DERP Zero Video metrics\n' "$device_label"

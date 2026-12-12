@@ -3,7 +3,10 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 mode="${1:-qt}"
-case "$mode" in qt|waydroid) ;; *) printf 'Usage: %s [qt|waydroid SERIAL BRIDGE_IP]\n' "$0" >&2; exit 2 ;; esac
+case "$mode" in
+    qt|waydroid|tailscale) ;;
+    *) printf 'Usage: %s [qt [CLIENT]|waydroid SERIAL BRIDGE_IP|tailscale SERIAL]\n' "$0" >&2; exit 2 ;;
+esac
 if [[ -n "${ZDESK_TEST_SYSROOT:-}" ]]; then
     export GST_PLUGIN_PATH_1_0="$ZDESK_TEST_SYSROOT/usr/lib/gstreamer-1.0"
     export LD_LIBRARY_PATH="$ZDESK_TEST_SYSROOT/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -42,11 +45,13 @@ if [[ "$mode" == qt ]]; then
     gst-launch-1.0 -m pulsesrc device="$playback_sink.monitor" \
         ! level interval=100000000 ! fakesink >"$fixture/playback.log" 2>&1 &
     monitor=$!
-    if ! scripts/test-desktop-linux.sh; then
+    if ! scripts/test-desktop-linux.sh "${2:-target/desktop/zdesk-desktop}"; then
         tail -20 "$fixture/playback.log" >&2
         exit 1
     fi
     printf 'Linux Qt emitted non-silent PCM into the isolated playback sink\n'
-else
+elif [[ "$mode" == waydroid ]]; then
     ZDESK_WAYDROID_MODE=lan scripts/test-waydroid.sh "${2:?Waydroid serial required}" "${3:?Bridge IP required}"
+else
+    integrations/tsnet/test-waydroid.sh "${2:?Android serial required}"
 fi

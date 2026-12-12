@@ -13,7 +13,7 @@ use zdesk_core::{
     tailscale::{Listener, Node},
 };
 
-use crate::{Sessions, admit_session, pairing::Authentication, stream, workspace};
+use crate::{Sessions, admit_session, handoff, pairing::Authentication, stream, workspace};
 
 pub(super) async fn serve(
     node: Arc<Node>,
@@ -75,7 +75,7 @@ pub(super) async fn serve(
                         _ = stopped.changed() => return,
                         result = signaling.accept(socket, allow_pairing) => result,
                     };
-                    let (mut tls, _) = match accepted {
+                    let (mut tls, previous_grant) = match accepted {
                         Ok(Some(value)) => value,
                         Ok(None) => {
                             tracing::info!("a new ZDesk device was paired over Tailscale");
@@ -83,6 +83,13 @@ pub(super) async fn serve(
                         }
                         Err(error) => {
                             tracing::debug!(%error, "connection rejected");
+                            return;
+                        }
+                    };
+                    let wait = match sessions.desktop_candidate(&tls, previous_grant) {
+                        Ok(wait) => wait,
+                        Err(error) => {
+                            tracing::debug!(%error, "desktop admission rejected");
                             return;
                         }
                     };
@@ -101,7 +108,10 @@ pub(super) async fn serve(
                     };
                     let result = async {
                         let overlay = OverlayTransport::new(remote, node.datagrams(remote)?)?;
-                        run_session(tls, grant, overlay, &sessions, stopped).await
+                        let active = wait.map(handoff::Waiting::activate).transpose()?;
+                        handoff::run(active, stopped, |stopped| {
+                            run_session(tls, grant, overlay, &sessions, stopped)
+                        }).await
                     }.await;
                     if let Err(error) = result {
                         tracing::warn!(%error, "Tailscale session closed");

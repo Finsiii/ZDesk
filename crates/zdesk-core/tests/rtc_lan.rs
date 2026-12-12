@@ -143,6 +143,36 @@ async fn granted_opus_payload_reaches_the_paired_viewer() -> Result<()> {
 }
 
 #[tokio::test]
+async fn audio_and_fragmented_video_preserve_the_same_capture_clock() -> Result<()> {
+    let (mut host, mut client) = paired_lan_session_with_audio(true).await?;
+    let mut audio = client.take_audio().context("missing negotiated audio")?;
+    let mut idr = vec![0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65];
+    idr.extend([0x55; 1400]);
+    let idr = Bytes::from(idr);
+    let silence = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+    let (mut video_stamp, mut audio_stamp) = (None, None);
+    let mut retry = tokio::time::interval(Duration::from_millis(100));
+    timeout(Duration::from_secs(3), async {
+        while video_stamp.is_none() || audio_stamp.is_none() {
+            tokio::select! {
+                frame = client.next_frame(), if video_stamp.is_none() => video_stamp = Some(frame?.capture_us),
+                packet = audio.recv(), if audio_stamp.is_none() => {
+                    audio_stamp = Some(packet.context("missing audio packet")?.capture_us);
+                }
+                _ = retry.tick() => {
+                    host.send_frame_at(idr.clone(), Duration::from_millis(100), Some(500_000)).await?;
+                    host.send_audio_at(silence.clone(), 0, Some(520_000)).await?;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await??;
+    assert_eq!(video_stamp, Some(Some(500_000)));
+    assert_eq!(audio_stamp, Some(Some(520_000)));
+    client.close().await
+}
+
+#[tokio::test]
 async fn paired_viewer_receives_stats_over_the_authenticated_lan_session() -> Result<()> {
     let (host, client) = paired_lan_session().await?;
     assert!(!client.control);

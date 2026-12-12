@@ -2,6 +2,7 @@ mod account_removal;
 mod audio;
 mod dashboard;
 mod enroll;
+mod handoff;
 mod hyprland_input;
 mod internet;
 mod media;
@@ -425,6 +426,7 @@ async fn main() -> Result<()> {
                     file_root,
                     clipboard_display: x11_display,
                     audio_source,
+                    handoff: None,
                     media: media::Settings {
                         format,
                         bitrate,
@@ -496,6 +498,31 @@ struct Sessions {
     clipboard_display: Option<String>,
     audio_source: Option<audio::Source>,
     media: media::Settings,
+    handoff: Option<Arc<handoff::Handoff>>,
+}
+
+impl Sessions {
+    fn desktop_candidate<S>(
+        &self,
+        tls: &tokio_rustls::server::TlsStream<S>,
+        grant: SessionGrant,
+    ) -> Result<Option<handoff::Waiting<'_>>> {
+        if !matches!(grant, SessionGrant::Desktop { .. }) {
+            return Ok(None);
+        }
+        let Some(handoff) = &self.handoff else {
+            return Ok(None);
+        };
+        let certificate = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .context("Missing authorized device certificate")?;
+        handoff
+            .queue(zdesk_core::pairing::device_id(certificate))
+            .map(Some)
+    }
 }
 
 const SESSION_HANDOVER_WAIT: Duration = Duration::from_secs(8);
@@ -518,7 +545,7 @@ async fn serve(
     tailnet: Option<(PathBuf, u16)>,
     invite: Option<Invite>,
     server: Authentication,
-    sessions: Sessions,
+    mut sessions: Sessions,
 ) -> Result<()> {
     let listener = if let Some(bind) = bind {
         let listener = TcpListener::bind(bind).await?;
@@ -540,6 +567,7 @@ async fn serve(
     let managed_dashboard = invite
         .as_ref()
         .is_some_and(|invite| invite.dashboard_socket.is_some());
+    sessions.handoff = managed_dashboard.then(|| Arc::new(handoff::Handoff::default()));
     let tailnet_account = tailnet.as_ref().map(|(path, _)| {
         path.parent()
             .and_then(|parent| parent.file_name())
@@ -611,6 +639,10 @@ async fn serve(
                 tailnet_account,
                 pairs.clone(),
                 session.clone(),
+                sessions
+                    .handoff
+                    .clone()
+                    .context("Missing dashboard handoff control")?,
             )?;
             tasks.spawn(dashboard.run(stopped.clone()));
             None
@@ -665,7 +697,7 @@ async fn serve(
                         result = server.accept(socket, lan_pairing) => result,
                         _ = stopped.changed() => return Ok(()),
                     };
-                    let (mut tls, _) = match authenticated {
+                    let (mut tls, previous_grant) = match authenticated {
                         Ok(Some(value)) => value,
                         Ok(None) => {
                             tracing::info!("a new ZDesk device was paired");
@@ -673,6 +705,13 @@ async fn serve(
                         }
                         Err(error) => {
                             tracing::debug!(%error, "connection rejected");
+                            return Ok(());
+                        }
+                    };
+                    let wait = match sessions.desktop_candidate(&tls, previous_grant) {
+                        Ok(wait) => wait,
+                        Err(error) => {
+                            tracing::debug!(%error, "desktop admission rejected");
                             return Ok(());
                         }
                     };
@@ -689,15 +728,17 @@ async fn serve(
                         tracing::debug!("paired permissions changed before session admission");
                         return Ok(());
                     };
-                    let result = match grant {
+                    let active = wait.map(handoff::Waiting::activate).transpose()?;
+                    let result = handoff::run(active, stopped, |mut stopped| async {
+                    match grant {
                         SessionGrant::Desktop { control, audio } => {
-                            let Some(backend) = sessions.backend else { return Ok(()); };
+                            let Some(backend) = sessions.backend.clone() else { return Ok(()); };
                             let peer = tokio::select! {
                                 result = HostSession::accept_with_audio(tls, sessions.media.format, control, audio) => result,
                                 _ = stopped.changed() => return Ok(()),
                             };
                             match peer {
-                                Ok(peer) => stream(peer, backend, sessions.media, control, sessions.audio_source, stopped).await,
+                                Ok(peer) => stream(peer, backend, sessions.media, control, sessions.audio_source.clone(), stopped).await,
                                 Err(error) => Err(error),
                             }
                         }
@@ -707,11 +748,12 @@ async fn serve(
                                 _ = stopped.changed() => return Ok(()),
                             };
                             match peer {
-                                Ok(peer) => workspace::serve(peer, sessions.file_root, sessions.clipboard_display, stopped).await,
+                                Ok(peer) => workspace::serve(peer, sessions.file_root.clone(), sessions.clipboard_display.clone(), stopped).await,
                                 Err(error) => Err(error),
                             }
                         }
-                    };
+                    }
+                    }).await;
                     if let Err(error) = result {
                         tracing::warn!(%error, "session closed");
                     }
@@ -807,6 +849,25 @@ async fn stream(
             )
         }
     };
+    let monitor_input = match &source {
+        media::Source::X11 {
+            display,
+            monitor: Some(monitor),
+        } if control => Some((display.clone(), monitor.clone())),
+        _ => None,
+    };
+    let media_origin_us = if peer.has_audio() {
+        use gstreamer::prelude::ClockExt;
+        gstreamer::init()?;
+        Some(gstreamer::SystemClock::obtain().time().useconds())
+    } else {
+        None
+    };
+    let capture_us = |clock: Option<u64>| {
+        clock
+            .zip(media_origin_us)
+            .map(|(clock, origin)| clock.saturating_sub(origin))
+    };
     let mut capture = media::spawn(source, settings);
     let mut audio = audio_source
         .filter(|_| peer.has_audio())
@@ -835,6 +896,10 @@ async fn stream(
                     None => std::future::pending().await,
                 }
             } => break result,
+            _ = capture.monitor_paused.changed(),
+                if monitor_input.is_some() && capture.monitor_paused.has_changed().is_ok() => {
+                    drop(x11.take());
+                }
             activity = peer.activity() => match activity {
                 Ok(event) => {
                     let result = if let Some(target) = &mut x11 {
@@ -853,6 +918,10 @@ async fn stream(
                         Ok(())
                     };
                     if let Err(error) = result {
+                        if error.is::<x11::MonitorUnavailable>() {
+                            drop(x11.take());
+                            continue;
+                        }
                         break Err(error);
                     }
                     capture.pacing.mark_input();
@@ -884,7 +953,7 @@ async fn stream(
                 Some(packet) => {
                     let skipped = last_audio_slot.replace(packet.slot)
                         .map_or(0, |last| packet.slot.saturating_sub(last).saturating_sub(1).min(250) as u16);
-                    if let Err(error) = peer.send_audio_with_gap(packet.encoded, skipped).await {
+                    if let Err(error) = peer.send_audio_at(packet.encoded, skipped, capture_us(packet.clock_us)).await {
                         tracing::warn!(%error, "Audio delivery stopped");
                         audio_open = false;
                         if let Some(audio) = &mut audio {
@@ -895,10 +964,20 @@ async fn stream(
                 None => audio_open = false,
             },
             frame = capture.frames.recv() => match frame {
-                Some(Ok((encoded, duration))) => {
-                    bytes += encoded.len() as u64;
+                Some(Ok(frame)) => {
+                    if *capture.monitor_paused.borrow() {
+                        continue;
+                    }
+                    if x11.is_none() && let Some((display, monitor)) = &monitor_input {
+                        match x11::Controller::new(display, settings.format, Some(monitor)) {
+                            Ok(input) => x11 = Some(input),
+                            Err(error) if error.is::<x11::MonitorUnavailable>() => continue,
+                            Err(error) => break Err(error),
+                        }
+                    }
+                    bytes += frame.encoded.len() as u64;
                     frames += 1;
-                    if let Err(error) = peer.send_frame(encoded, duration).await {
+                    if let Err(error) = peer.send_frame_at(frame.encoded, frame.interval, capture_us(frame.clock_us)).await {
                         break Err(error);
                     }
                     if peer.take_keyframe_request() {

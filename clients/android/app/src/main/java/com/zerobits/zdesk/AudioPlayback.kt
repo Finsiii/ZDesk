@@ -70,7 +70,8 @@ internal class AudioPlayback : AutoCloseable {
                         if (packet > 0) {
                             val bytes = (packet and AUDIO_LENGTH_MASK).toInt()
                             check(bytes in 1..MAX_OPUS_PACKET && bytes <= buffer.capacity())
-                            codec.queueInputBuffer(input, 0, bytes, packet ushr 11, 0)
+                            val timestamp = MediaTiming.timeUs(packet, 11, packet ushr 11)
+                            codec.queueInputBuffer(input, 0, bytes, timestamp, 0)
                             input = -1
                         }
                     }
@@ -88,9 +89,12 @@ internal class AudioPlayback : AutoCloseable {
                                 val buffer = checkNotNull(codec.getOutputBuffer(output))
                                 buffer.limit(info.offset + info.size)
                                 buffer.position(info.offset)
-                                timing.silenceBefore(info.presentationTimeUs, info.size, audio.underrunCount)?.let {
+                                val timestamp = info.presentationTimeUs
+                                timing.silenceBefore(MediaTiming.withoutFlag(timestamp), info.size, audio.underrunCount)?.let {
                                     queuePcm(audio, it, running)
                                 }
+                                val delay = MediaTiming.delayUs(handle, timestamp)
+                                if (delay != null) waitForPlayout(delay, running)
                                 val written = queuePcm(audio, buffer, running)
                                 if (written > 0 && !started) {
                                     Log.i("ZDesk", "Audio playback started (MediaCodec and AudioTrack)")
@@ -136,6 +140,15 @@ internal class AudioPlayback : AutoCloseable {
             buffer.clear()
             buffer.limit((gap * SAMPLE_RATE / 1_000_000L).toInt() * bytesPerFrame)
             return buffer
+        }
+    }
+
+    private fun waitForPlayout(delayUs: Int, running: AtomicBoolean) {
+        val deadline = System.nanoTime() + delayUs * 1_000L
+        while (running.get()) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) return
+            LockSupport.parkNanos(minOf(remaining, 10_000_000L))
         }
     }
 

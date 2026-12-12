@@ -34,3 +34,34 @@ For direct and TURN tests, install Coturn and enable user and network
 namespaces. For the NVENC run, supply an NVIDIA driver and a GStreamer build
 with `nvh264enc`. Set the test-specific `ZDESK_TEST_SYSROOT` only if the test
 dependencies live outside system directories.
+
+## 1080p60 encoder comparison
+
+The same isolated X11 motion workload ran for two six-second sessions per
+encoder on the RTX 4050. Both used the Fixed profile and a 3,000 kbit/s target.
+
+| Encoder | Peak sampled host PSS | Mean host CPU across 12 logical CPUs | Delivered video payload per session |
+| --- | ---: | ---: | ---: |
+| NVENC | 266,258 KiB | 3.71% | 2.32–2.35 MB |
+| Vulkan Video | 148,481 KiB | 6.77% | 9.55 MB |
+
+Both paths delivered 362 frames per session. Vulkan Video reduced host
+memory by 44%. Its measured payload was about four times larger despite the
+same bitrate target. The Vulkan path remains opt-in while driver rate
+control and wider device compatibility are evaluated.
+
+```sh
+ZDESK_TEST_WIDTH=1920 ZDESK_TEST_HEIGHT=1080 ZDESK_TEST_FPS=60 \
+  ZDESK_TEST_WORKLOAD=motion ZDESK_TEST_SECONDS=6 ZDESK_TEST_ITERATIONS=2 \
+  ZDESK_TEST_ENCODER=vulkan scripts/benchmark-lan.sh
+```
+
+## Hybrid static region prototype
+
+`python3 experiments/hybrid/compare.py` generates 90 synthetic workspace
+frames and compares H.264 with H.264 plus one lossless PNG region. The
+measured prototype used 42,747 bytes against 51,913 bytes for the H.264
+baseline. The reconstructed terminal region matched the original pixels.
+Its RGB mean absolute error fell from 1.586 to zero. The test does not
+model changing terminal content, WebRTC signaling overhead, or transport
+loss. It runs outside the live encoder and clients.

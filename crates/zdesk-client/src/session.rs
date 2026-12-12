@@ -32,6 +32,10 @@ const MAX_SESSIONS: usize = 4;
 const MAX_DECODER_WAIT: Duration = Duration::from_millis(40);
 const LENGTH_MASK: u64 = (1 << 22) - 1;
 const KEYFRAME_FLAG: u64 = 1 << 22;
+const CAPTURE_TIME_FLAG: u64 = 1 << 61;
+const CAPTURE_TIME_MAX: u64 = (1 << 38) - 1;
+const PLAYOUT_BUFFER: Duration = Duration::from_millis(100);
+const MAX_PLAYOUT_DELAY: Duration = Duration::from_millis(160);
 pub(crate) const AUDIO_LENGTH_MASK: i64 = (1 << 11) - 1;
 
 #[derive(Serialize)]
@@ -64,6 +68,7 @@ pub(crate) struct Session {
     frames: Mutex<Receiver<Frame>>,
     audio: Mutex<Receiver<AudioPacket>>,
     audio_stalled: AtomicBool,
+    playout: Mutex<Playout>,
     input: InputQueue,
     stop: watch::Sender<bool>,
     received: AtomicU64,
@@ -184,6 +189,7 @@ pub(crate) fn open(
         frames: Mutex::new(frames),
         audio: Mutex::new(audio),
         audio_stalled: AtomicBool::new(false),
+        playout: Mutex::new(Playout::default()),
         input: InputQueue::default(),
         stop,
         received: AtomicU64::new(0),
@@ -231,6 +237,9 @@ pub(crate) fn open(
             let Some(active) = route.as_ref() else { break };
             recovery.attempt = 0;
             generation = generation.wrapping_add(1).max(1);
+            if let Ok(mut playout) = session.playout.lock() {
+                *playout = Playout::default();
+            }
             session.audio_stalled.store(false, Ordering::Relaxed);
             session.update(State::Connected {
                 format: peer.format,
@@ -475,7 +484,12 @@ impl Session {
         }
     }
 
-    pub(crate) fn frame(&self, destination: &mut [u8], wait_ms: u32) -> i64 {
+    pub(crate) fn frame(
+        &self,
+        destination: &mut [u8],
+        wait_ms: u32,
+        use_capture_clock: bool,
+    ) -> i64 {
         let frame = match self.next_frame(wait_ms) {
             Ok(Some(frame)) => frame,
             Ok(None) => return 0,
@@ -487,13 +501,21 @@ impl Session {
         };
         destination.copy_from_slice(&frame.encoded);
         debug_assert!(size as u64 <= LENGTH_MASK);
-        let metadata = (frame.presentation_us << 23)
-            | if frame.keyframe { KEYFRAME_FLAG } else { 0 }
+        let metadata = pack_media_time(
+            frame.presentation_us,
+            frame.capture_us.filter(|_| use_capture_clock),
+            23,
+        ) | if frame.keyframe { KEYFRAME_FLAG } else { 0 }
             | size as u64;
         metadata as i64
     }
 
-    pub(crate) fn audio_packet(&self, destination: &mut [u8], wait_ms: u32) -> i64 {
+    pub(crate) fn audio_packet(
+        &self,
+        destination: &mut [u8],
+        wait_ms: u32,
+        use_capture_clock: bool,
+    ) -> i64 {
         if self.audio_stalled.load(Ordering::Relaxed)
             || !self
                 .state
@@ -526,7 +548,49 @@ impl Session {
         };
         destination.copy_from_slice(&packet.encoded);
         debug_assert!(size as i64 <= AUDIO_LENGTH_MASK);
-        (packet.presentation_us as i64) << 11 | size as i64
+        (pack_media_time(
+            packet.presentation_us,
+            packet.capture_us.filter(|_| use_capture_clock),
+            11,
+        ) | size as u64) as i64
+    }
+
+    pub(crate) fn playout_delay_us(&self, capture_us: u64) -> u32 {
+        if capture_us > CAPTURE_TIME_MAX {
+            return 0;
+        }
+        self.playout.lock().map_or(0, |mut playout| {
+            playout.delay(capture_us, Instant::now()).as_micros() as u32
+        })
+    }
+}
+
+fn pack_media_time(rtp_us: u64, capture_us: Option<u64>, shift: u32) -> u64 {
+    capture_us.map_or(rtp_us << shift, |timestamp| {
+        CAPTURE_TIME_FLAG | (timestamp << shift)
+    })
+}
+
+#[derive(Default)]
+struct Playout {
+    anchor: Option<(u64, Instant)>,
+}
+
+impl Playout {
+    fn delay(&mut self, capture_us: u64, now: Instant) -> Duration {
+        let (first_us, local) = *self
+            .anchor
+            .get_or_insert((capture_us, now + PLAYOUT_BUFFER));
+        let offset = Duration::from_micros(capture_us.abs_diff(first_us));
+        let target = if capture_us >= first_us {
+            local.checked_add(offset)
+        } else {
+            local.checked_sub(offset)
+        };
+        target
+            .map(|target| target.saturating_duration_since(now))
+            .filter(|delay| *delay <= MAX_PLAYOUT_DELAY)
+            .unwrap_or_default()
     }
 }
 
@@ -537,6 +601,19 @@ mod tests {
         rtc::HostSession,
         signaling::{SignalingServer, Trust},
     };
+
+    #[test]
+    fn playout_pairs_capture_times_and_bounds_scheduling() {
+        let start = Instant::now();
+        let mut playout = Playout::default();
+        assert_eq!(playout.delay(30_000, start), Duration::from_millis(100));
+        assert_eq!(playout.delay(10_000, start), Duration::from_millis(80));
+        assert_eq!(
+            playout.delay(50_000, start + Duration::from_millis(20)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(playout.delay(400_000, start), Duration::ZERO);
+    }
 
     #[tokio::test]
     async fn authenticated_lan_session_reopens_after_the_host_closes_its_peer() -> Result<()> {
@@ -628,6 +705,7 @@ mod tests {
             frames: Mutex::new(frames),
             audio: Mutex::new(audio),
             audio_stalled: Default::default(),
+            playout: Mutex::default(),
             input: InputQueue::default(),
             stop,
             received: Default::default(),

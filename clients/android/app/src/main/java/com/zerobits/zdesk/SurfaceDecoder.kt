@@ -181,7 +181,8 @@ internal class SurfaceDecoder : AutoCloseable {
                 check(metadata != -2L) { "Encoded frame exceeds decoder input buffer" }
                 if (metadata > 0) {
                     val flags = if (metadata and (1L shl 22) != 0L) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    codec.queueInputBuffer(input, 0, frameSize(metadata), System.nanoTime() / 1_000, flags)
+                    val timestamp = MediaTiming.timeUs(metadata, 23, System.nanoTime() / 1_000)
+                    codec.queueInputBuffer(input, 0, frameSize(metadata), timestamp, flags)
                     input = -1
                     hasWork = true
                 }
@@ -199,8 +200,9 @@ internal class SurfaceDecoder : AutoCloseable {
                     newestTimestamp = info.presentationTimeUs
                 }
                 val presentAt = System.nanoTime()
-                decodeMs = ((presentAt / 1_000 - newestTimestamp) / 1_000).coerceAtLeast(0)
-                codec.releaseOutputBuffer(output, presentAt)
+                val delayUs = MediaTiming.delayUs(handle, newestTimestamp)
+                decodeMs = if (delayUs == null) ((presentAt / 1_000 - newestTimestamp) / 1_000).coerceAtLeast(0) else null
+                codec.releaseOutputBuffer(output, presentAt + (delayUs ?: 0) * 1_000L)
                 rendered += 1
                 if (BuildConfig.DEBUG && rendered == 1L) {
                     Log.i("ZDesk", "Surface rendering codec=${codec.name} firstOutputMs=${SystemClock.elapsedRealtime() - started}")

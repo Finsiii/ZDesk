@@ -1,0 +1,24 @@
+# Replace both documentation addresses with the dedicated relay's local IPv4.
+listening-ip=203.0.113.10
+relay-ip=203.0.113.10
+listening-port=3478
+min-port=49170
+max-port=49200
+realm=zdesk.example
+lt-cred-mech
+userdb=/var/lib/turnserver/turndb
+user-quota=4
+total-quota=24
+no-cli
+no-tcp
+no-tls
+no-dtls
+no-tcp-relay
+no-multicast-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255

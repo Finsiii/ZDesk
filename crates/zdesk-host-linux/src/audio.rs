@@ -48,6 +48,7 @@ impl Source {
 pub(super) struct Packet {
     pub(super) encoded: Bytes,
     pub(super) slot: u64,
+    pub(super) clock_us: Option<u64>,
 }
 
 #[derive(Default)]
@@ -114,6 +115,7 @@ fn run(source: &Source, output: &mpsc::Sender<Packet>) -> Result<()> {
         .downcast::<AppSink>()
         .map_err(|_| anyhow!("Invalid audio sink"))?;
     let bus = pipeline.0.bus().context("Missing audio capture bus")?;
+    pipeline.0.use_clock(Some(&gst::SystemClock::obtain()));
     pipeline.0.set_state(gst::State::Playing)?;
     let mut flowing = false;
     let mut clock = CaptureClock::default();
@@ -130,6 +132,7 @@ fn run(source: &Source, output: &mpsc::Sender<Packet>) -> Result<()> {
         };
         let buffer = sample.buffer_owned().context("Missing audio packet")?;
         let slot = clock.observe(buffer.pts().map(gst::ClockTime::nseconds));
+        let clock_us = crate::media::sample_clock_us(&sample, &pipeline.0);
         let mapped = buffer
             .into_mapped_buffer_readable()
             .map_err(|_| anyhow!("Could not map audio packet"))?;
@@ -140,6 +143,7 @@ fn run(source: &Source, output: &mpsc::Sender<Packet>) -> Result<()> {
         let _ = output.try_send(Packet {
             encoded: Bytes::from_owner(mapped),
             slot,
+            clock_us,
         });
     }
     Ok(())

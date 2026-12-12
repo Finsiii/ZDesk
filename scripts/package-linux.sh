@@ -53,6 +53,9 @@ install -D -m 644 README.md "$stage/share/doc/zdesk/README.md"
 install -D -m 644 STATUS.md "$stage/share/doc/zdesk/STATUS.md"
 install -D -m 644 docs/benchmarks/linux-release-candidate.md \
     "$stage/share/doc/zdesk/docs/benchmarks/linux-release-candidate.md"
+install -D -m 644 docs/deployment/internet.md "$stage/share/doc/zdesk/docs/deployment/internet.md"
+install -D -m 644 deployment/systemd/zdesk-signaling.service "$stage/share/doc/zdesk/deployment/systemd/zdesk-signaling.service"
+install -D -m 644 deployment/coturn/turnserver.conf.example "$stage/share/doc/zdesk/deployment/coturn/turnserver.conf.example"
 
 epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -C "$stage" -cf - . |

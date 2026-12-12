@@ -20,19 +20,22 @@ use crate::{
     pacing,
     policy::{Budget, Policy, PressureMeter, Profile},
     portal::PipeWireStream,
-    x11::{Monitor, MonitorWatch},
+    x11::{Monitor, MonitorUnavailable, MonitorWatch},
 };
 
 const PIPEWIRE_SOURCE: &str = "zdesk_portal_capture";
 const PIPEWIRE_RESTART_LIMIT: u8 = 3;
 const PIPEWIRE_RESTART_RESET: Duration = Duration::from_secs(30);
-const ENCODERS: &[&str] = &["vah264enc", "nvh264enc", "x264enc"];
+const MONITOR_RECHECK: Duration = Duration::from_millis(250);
+const AUTO_ENCODERS: &[&str] = &["vah264enc", "nvh264enc", "x264enc"];
+const VULKAN_ENCODER: &str = "vulkanh264enc";
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum Encoder {
     Auto,
     Vaapi,
     Nvenc,
+    Vulkan,
     Software,
 }
 
@@ -45,11 +48,18 @@ pub struct Settings {
 }
 
 pub struct Capture {
-    pub frames: mpsc::Receiver<Result<(Bytes, Duration)>>,
+    pub frames: mpsc::Receiver<Result<EncodedFrame>>,
     pub worker: JoinHandle<()>,
     pub keyframe: Arc<AtomicBool>,
     pub pacing: Arc<pacing::Control>,
     pub status: watch::Receiver<Option<EncoderStatus>>,
+    pub monitor_paused: watch::Receiver<bool>,
+}
+
+pub(super) struct EncodedFrame {
+    pub(super) encoded: Bytes,
+    pub(super) interval: Duration,
+    pub(super) clock_us: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +80,8 @@ pub enum Source {
 pub fn installed_features() -> Vec<(&'static str, bool)> {
     ["ximagesrc", "pipewiresrc", "h264parse", "appsink"]
         .into_iter()
-        .chain(ENCODERS.iter().copied())
+        .chain(AUTO_ENCODERS.iter().copied())
+        .chain([VULKAN_ENCODER])
         .map(|name| (name, gst::ElementFactory::find(name).is_some()))
         .collect()
 }
@@ -82,8 +93,10 @@ pub fn spawn(source: Source, settings: Settings) -> Capture {
     let pacing = Arc::new(pacing::Control::new(settings.format.fps));
     let pacing_worker = Arc::clone(&pacing);
     let (publish, status) = watch::channel(None);
+    let (pause_monitor, monitor_paused) = watch::channel(false);
     let worker = tokio::task::spawn_blocking(move || {
-        let run = || {
+        let mut last_sample = None;
+        let mut run = || {
             capture(
                 &source,
                 settings,
@@ -91,12 +104,40 @@ pub fn spawn(source: Source, settings: Settings) -> Capture {
                 &requested,
                 Arc::clone(&pacing_worker),
                 &publish,
+                &mut last_sample,
             )
         };
         let mut recovery = PipeWireRecovery::default();
         while let Err(error) = run() {
             if sender.is_closed() {
                 break;
+            }
+            if error.is::<MonitorUnavailable>()
+                && let Source::X11 {
+                    display,
+                    monitor: Some(monitor),
+                } = &source
+            {
+                pause_monitor.send_replace(true);
+                publish.send_replace(None);
+                tracing::info!("waiting for the authorized X11 monitor and its original geometry");
+                loop {
+                    if sender.is_closed() {
+                        return;
+                    }
+                    std::thread::park_timeout(MONITOR_RECHECK);
+                    match MonitorWatch::new(display, monitor) {
+                        Ok(_) => break,
+                        Err(error) if error.is::<MonitorUnavailable>() => {}
+                        Err(error) => {
+                            let _ = sender.blocking_send(Err(error));
+                            return;
+                        }
+                    }
+                }
+                tracing::info!("reopening the authorized X11 monitor");
+                pause_monitor.send_replace(false);
+                continue;
             }
             if !matches!(&source, Source::PipeWire(_)) || !error.is::<PipeWireLinkLost>() {
                 let _ = sender.blocking_send(Err(error));
@@ -117,6 +158,7 @@ pub fn spawn(source: Source, settings: Settings) -> Capture {
         keyframe,
         pacing,
         status,
+        monitor_paused,
     }
 }
 
@@ -133,10 +175,11 @@ impl Drop for Pipeline {
 fn capture(
     source: &Source,
     settings: Settings,
-    sender: &mpsc::Sender<Result<(Bytes, Duration)>>,
+    sender: &mpsc::Sender<Result<EncodedFrame>>,
     requested: &AtomicBool,
     pacing: Arc<pacing::Control>,
     publish: &watch::Sender<Option<EncoderStatus>>,
+    last_sample: &mut Option<Instant>,
 ) -> Result<()> {
     gst::init()?;
     let monitor_watch = match source {
@@ -147,10 +190,11 @@ fn capture(
         _ => None,
     };
     let candidates = match settings.encoder {
-        Encoder::Auto => ENCODERS,
-        Encoder::Vaapi => &ENCODERS[..1],
-        Encoder::Nvenc => &ENCODERS[1..2],
-        Encoder::Software => &ENCODERS[2..],
+        Encoder::Auto => AUTO_ENCODERS,
+        Encoder::Vaapi => &["vah264enc"],
+        Encoder::Nvenc => &["nvh264enc"],
+        Encoder::Vulkan => &[VULKAN_ENCODER],
+        Encoder::Software => &["x264enc"],
     };
     let mut failures = Vec::new();
     let mut policy = Policy::new(settings.profile, settings.format.fps, settings.bitrate);
@@ -186,6 +230,9 @@ fn capture(
             sender,
         ) {
             Ok(mut capture) => {
+                if let Some(monitor) = &monitor_watch {
+                    monitor.check()?;
+                }
                 capture.monitor = monitor_watch;
                 let status = EncoderStatus {
                     encoder,
@@ -201,6 +248,7 @@ fn capture(
                     sender,
                     requested,
                     (publish, status),
+                    last_sample,
                 );
             }
             Err(error) if error.is::<PipeWireLinkLost>() => return Err(error),
@@ -243,7 +291,7 @@ fn start(
     encoder: &str,
     bitrate: u32,
     pacing: Arc<pacing::Control>,
-    sender: &mpsc::Sender<Result<(Bytes, Duration)>>,
+    sender: &mpsc::Sender<Result<EncodedFrame>>,
 ) -> Result<RunningCapture> {
     let started = Instant::now();
     let VideoFormat { width, height, fps } = settings.format;
@@ -255,6 +303,9 @@ fn start(
         }
         "nvh264enc" => format!(
             "nvh264enc name=encoder preset=p4 tune=ultra-low-latency rc-mode=cbr bitrate={bitrate} gop-size={fps} bframes=0 zerolatency=true"
+        ),
+        VULKAN_ENCODER => format!(
+            "vulkanupload ! vulkanh264enc name=encoder rate-control=cbr bitrate={bitrate} idr-period={fps} num-ref-frames=1 b-frames=0"
         ),
         "x264enc" => format!(
             "x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} bframes=0"
@@ -283,6 +334,7 @@ fn start(
         .downcast::<AppSink>()
         .map_err(|_| anyhow!("invalid app sink"))?;
     let encoder = pipeline.0.by_name("encoder").context("missing encoder")?;
+    pipeline.0.use_clock(Some(&gst::SystemClock::obtain()));
     if adaptive {
         let pad = pipeline
             .0
@@ -309,14 +361,16 @@ fn start(
 }
 
 impl RunningCapture {
+    #[allow(clippy::too_many_arguments)]
     fn stream(
         &mut self,
         settings: Settings,
         mut policy: Policy,
         pacing: &pacing::Control,
-        sender: &mpsc::Sender<Result<(Bytes, Duration)>>,
+        sender: &mpsc::Sender<Result<EncodedFrame>>,
         requested: &AtomicBool,
         (publish, mut status): (&watch::Sender<Option<EncoderStatus>>, EncoderStatus),
+        last_sample: &mut Option<Instant>,
     ) -> Result<()> {
         let adaptive = settings.profile != Profile::Fixed;
         let mutable_bitrate = self
@@ -392,22 +446,32 @@ impl RunningCapture {
             };
             last_frame = Instant::now();
             let buffer = sample.buffer_owned().context("missing encoded buffer")?;
+            let clock_us = sample_clock_us(&sample, &self.pipeline.0);
             if !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT) {
                 last_keyframe = last_frame;
             }
             let pts = buffer.pts().map(gst::ClockTime::nseconds);
-            let duration = pts
+            let source_duration = pts
                 .zip(previous_pts)
                 .and_then(|(now, last)| now.checked_sub(last))
                 .filter(|value| *value > 0)
-                .map(Duration::from_nanos)
+                .map(Duration::from_nanos);
+            let wall_duration = last_sample
+                .replace(last_frame)
+                .map(|at| last_frame.duration_since(at));
+            let duration = source_duration
+                .or(wall_duration)
                 .unwrap_or(default_duration);
             previous_pts = pts;
             let mapped = buffer
                 .into_mapped_buffer_readable()
                 .map_err(|_| anyhow!("could not map encoded data"))?;
             if sender
-                .blocking_send(Ok((Bytes::from_owner(mapped), duration)))
+                .blocking_send(Ok(EncodedFrame {
+                    encoded: Bytes::from_owner(mapped),
+                    interval: duration,
+                    clock_us,
+                }))
                 .is_err()
             {
                 return Ok(());
@@ -415,6 +479,14 @@ impl RunningCapture {
         }
         Ok(())
     }
+}
+
+pub(super) fn sample_clock_us(sample: &gst::Sample, pipeline: &gst::Pipeline) -> Option<u64> {
+    let pts = sample.buffer()?.pts()?;
+    let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
+    let start = pipeline.base_time()?.nseconds();
+    let running = segment.to_running_time(pts)?.nseconds();
+    start.checked_add(running).map(|nanos| nanos / 1_000)
 }
 
 #[derive(Default)]

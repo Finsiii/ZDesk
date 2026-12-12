@@ -479,7 +479,7 @@ fn effective_access(peer: &PairedDevice, file_scope: Option<&Path>) -> Workspace
     access
 }
 
-fn device_id(certificate: &CertificateDer<'_>) -> String {
+pub fn device_id(certificate: &CertificateDer<'_>) -> String {
     URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, certificate.as_ref()))
 }
 

@@ -3,6 +3,7 @@ mod host;
 mod internet;
 mod latency;
 mod lease;
+mod media_clock;
 mod overlay;
 mod video;
 mod workspace;
@@ -28,7 +29,10 @@ use webrtc::{
     },
     rtp_transceiver::{
         RTCPFeedback,
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        rtp_codec::{
+            RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
+            RTPCodecType,
+        },
     },
 };
 
@@ -148,6 +152,15 @@ impl Peer {
                 },
                 RTPCodecType::Audio,
             )?;
+            for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
+                media.register_header_extension(
+                    RTCRtpHeaderExtensionCapability {
+                        uri: media_clock::URI.into(),
+                    },
+                    kind,
+                    None,
+                )?;
+            }
         }
         let registry = register_default_interceptors(Registry::new(), &mut media)?;
         Self::configure(transport, media, registry, MAX_DATA_BYTES).await

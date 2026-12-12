@@ -57,7 +57,7 @@ void feed(std::stop_token stop, GstAppSrc *source, int64_t handle) {
     std::vector<uint8_t> encoded(frameLimit);
     bool waitingForKeyframe = true;
     while (!stop.stop_requested()) {
-        const auto value = zdesk_frame(handle, encoded.data(), encoded.size(), 30);
+        const auto value = zdesk_timed_frame(handle, encoded.data(), encoded.size(), 30);
         if (value < 0) break;
         if (value == 0) continue;
         const auto metadata = uint64_t(value);
@@ -72,7 +72,11 @@ void feed(std::stop_token stop, GstAppSrc *source, int64_t handle) {
         auto *buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
         if (!buffer) break;
         gst_buffer_fill(buffer, 0, encoded.data(), size);
-        GST_BUFFER_PTS(buffer) = (metadata >> 23) * GST_USECOND;
+        const auto running = gst_element_get_current_running_time(GST_ELEMENT(source));
+        const auto now = GST_CLOCK_TIME_IS_VALID(running) ? running : 0;
+        const auto delayUs = (metadata & zdeskCaptureTime)
+            ? zdesk_playout_delay(handle, (metadata & ~zdeskCaptureTime) >> 23) : 0;
+        GST_BUFFER_PTS(buffer) = now + delayUs * GST_USECOND;
         if (!keyframe) GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
         if (gst_app_src_push_buffer(source, buffer) != GST_FLOW_OK) break;
     }
@@ -113,7 +117,7 @@ bool VideoSurface::start(int64_t handle, QSize resolution, bool control, bool ha
     const auto launch = QStringLiteral(
         "appsrc name=encoded is-live=true block=false format=time max-buffers=3 max-bytes=0 "
         "caps=\"video/x-h264,stream-format=(string)byte-stream,alignment=(string)au\" "
-        "! h264parse ! %1%2 ! %3 name=output sync=false force-aspect-ratio=true")
+        "! h264parse ! %1%2 ! %3 name=output sync=true force-aspect-ratio=true")
         .arg(decoder_, middle, QString::fromLatin1(sink)).toUtf8();
     GError *problem = nullptr;
     pipeline_ = gst_parse_launch(launch.constData(), &problem);

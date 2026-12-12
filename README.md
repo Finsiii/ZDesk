@@ -231,8 +231,20 @@ Android exposes the connection choice on the device screen. See [ZDesk Connect](
 
 Outbound rendezvous supports direct connections and a Coturn fallback.
 `scripts/test-internet.sh direct` and `scripts/test-internet.sh relay` exercise
-those paths in an isolated network fixture. See [STATUS.md](STATUS.md) for
-verification results and current limitations.
+those paths in an isolated network fixture. See the
+[public relay setup](docs/deployment/internet.md) for the service units,
+Coturn template, and endpoint profiles. [STATUS.md](STATUS.md) records the
+verified environments.
+
+When another trusted device opens a desktop session while the dashboard host
+is busy, **This computer** displays the waiting device. Choose **Hand off**
+to release the first session and admit the waiting device. The host continues
+to share the same desktop and authorized monitor. The new client establishes
+its own media connection and viewport.
+
+On Linux with GStreamer Vulkan Video support, `zdesk-host serve --encoder vulkan`
+selects the optional Vulkan H.264 path. The NVENC and software paths are also
+available. See the [encoder comparison](docs/benchmarks/linux-release-candidate.md#1080p60-encoder-comparison).
 
 ## Desktop clients
 
