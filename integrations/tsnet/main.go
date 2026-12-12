@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -109,12 +110,21 @@ func zdesk_tsnet_refresh_route(handle C.int64_t) {
 
 //export zdesk_tsnet_dial
 func zdesk_tsnet_dial(handle C.int64_t, remoteAddress *C.char) C.int {
+	return dial(handle, remoteAddress, dialTimeout)
+}
+
+//export zdesk_tsnet_dial_fast
+func zdesk_tsnet_dial_fast(handle C.int64_t, remoteAddress *C.char) C.int {
+	return dial(handle, remoteAddress, 3*time.Second)
+}
+
+func dial(handle C.int64_t, remoteAddress *C.char, deadline time.Duration) C.int {
 	node := findNode(int64(handle))
 	addr, err := netip.ParseAddrPort(boundedString(remoteAddress, maxAddressLength))
 	if node == nil || err != nil || !tailnetIPv4(addr.Addr()) || addr.Port() == 0 {
 		return invalidHandle
 	}
-	fd, err := node.dial(addr)
+	fd, err := node.dial(addr, deadline)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return timedOut

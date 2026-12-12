@@ -72,7 +72,7 @@ RULES
 wait_log() {
     local path=$1 marker=$2
     for _ in {1..100}; do
-        if grep -q "$marker" "$path"; then return; fi
+        if [[ -f "$path" ]] && grep -q "$marker" "$path"; then return; fi
         sleep 0.1
     done
     cat "$path"
@@ -212,8 +212,26 @@ if [[ -n "${ZDESK_INTERNET_QT:-}" ]]; then
     printf 'Linux Qt %s video and input passed across two isolated NATs\n' "$mode"
     exit 0
 fi
-"${client[@]}" test "${client_args[@]}" \
-    --frames "${ZDESK_TEST_FRAMES:-60}" --exercise-input --h264 "$keydir/desktop.h264" | tee "$fixture/client.log"
+if [[ "${ZDESK_TEST_NETWORK_BUDGET:-0}" == 1 ]]; then
+    "${client[@]}" test "${client_args[@]}" --seconds 22 --exercise-input --h264 "$keydir/desktop.h264" \
+        >"$fixture/client.log" 2>&1 &
+    video_pid=$!
+    owned+=("$video_pid")
+    wait_log "$fixture/received" '^a$'
+    gst-launch-1.0 -q videotestsrc is-live=true pattern=ball \
+        ! video/x-raw,width=640,height=360,framerate=30/1 ! ximagesink >"$fixture/motion.log" 2>&1 &
+    fixture_workload=$!
+    in_ns "$client_router" tc qdisc add dev internal root netem loss 25%
+    wait_log "$fixture/host.log" 'applied_kbps=2250'
+    in_ns "$client_router" tc qdisc del dev internal root
+    wait_log "$fixture/host.log" 'applied_kbps=3000'
+    wait "$video_pid"
+    grep 'updated streaming budget' "$fixture/host.log"
+    cat "$fixture/client.log"
+else
+    "${client[@]}" test "${client_args[@]}" \
+        --frames "${ZDESK_TEST_FRAMES:-60}" --exercise-input --h264 "$keydir/desktop.h264" | tee "$fixture/client.log"
+fi
 grep -qi "path=$mode" "$fixture/client.log"
 grep -qx a "$fixture/received"
 gst-launch-1.0 -q filesrc location="$keydir/desktop.h264" ! h264parse ! avdec_h264 ! fakesink

@@ -479,7 +479,7 @@ impl Node {
     }
 
     pub async fn connect_for_pairing(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
-        self.connect_with_attempts(remote, 4).await
+        self.connect_with_attempts(remote, 3).await
     }
 
     async fn connect_with_attempts(
@@ -491,7 +491,7 @@ impl Node {
         ensure!(remote.port() != 0, "Enter a Tailscale signaling port");
         let remote = Arc::new(CString::new(remote.to_string())?);
         for _ in 1..attempts {
-            match self.connect_once(remote.clone()).await {
+            match self.connect_once(remote.clone(), self.api.dial).await {
                 Ok(socket) => return Ok(socket),
                 Err(error) if error.downcast_ref::<io::Error>().is_some() => {
                     sleep(DIAL_RETRY_DELAY).await;
@@ -499,16 +499,20 @@ impl Node {
                 Err(error) => return Err(error).context("Tailscale signaling connection failed"),
             }
         }
-        self.connect_once(remote)
+        self.connect_once(remote, self.api.dial)
             .await
             .context("Tailscale signaling connection failed")
     }
 
-    async fn connect_once(self: &Arc<Self>, remote: Arc<CString>) -> Result<UnixStream> {
+    async fn connect_once(
+        self: &Arc<Self>,
+        remote: Arc<CString>,
+        dial: bridge::Dial,
+    ) -> Result<UnixStream> {
         let node = Arc::clone(self);
         let fd = spawn_blocking(move || {
             // The bridge transfers ownership of a new stream descriptor on success.
-            let result = unsafe { (node.api.dial)(node.handle, remote.as_ptr()) };
+            let result = unsafe { dial(node.handle, remote.as_ptr()) };
             if result == BRIDGE_TIMED_OUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -540,15 +544,34 @@ impl Node {
         self: &Arc<Self>,
         remote: SocketAddr,
     ) -> Result<(UnixStream, crate::rtc::OverlayTransport)> {
-        self.open_session_with_attempts(remote, 2).await
+        let stream = self.connect(remote).await?;
+        self.session_transport(remote, stream).await
     }
 
-    pub async fn open_session_with_attempts(
+    pub async fn open_session_once(
         self: &Arc<Self>,
         remote: SocketAddr,
-        attempts: usize,
+        fast: bool,
     ) -> Result<(UnixStream, crate::rtc::OverlayTransport)> {
-        let stream = self.connect_with_attempts(remote, attempts).await?;
+        peer_ipv4(remote.ip())?;
+        ensure!(remote.port() != 0, "Enter a Tailscale signaling port");
+        let dial = if fast {
+            self.api.dial_fast.unwrap_or(self.api.dial)
+        } else {
+            self.api.dial
+        };
+        let stream = self
+            .connect_once(Arc::new(CString::new(remote.to_string())?), dial)
+            .await
+            .context("Tailscale signaling connection failed")?;
+        self.session_transport(remote, stream).await
+    }
+
+    async fn session_transport(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        stream: UnixStream,
+    ) -> Result<(UnixStream, crate::rtc::OverlayTransport)> {
         let node = Arc::clone(self);
         let peer = remote.ip();
         let datagrams = spawn_blocking(move || node.datagrams(peer)).await??;

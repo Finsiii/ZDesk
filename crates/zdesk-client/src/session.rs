@@ -237,7 +237,7 @@ pub(crate) fn open_requested(
                     Some(active) => active,
                     vacant => vacant.insert(Route::start(provider, address, config.clone()).await?),
                 };
-                active.desktop(&identity, &profile, height).await
+                active.desktop(&identity, &profile, height, recovery.fast_dial()).await
             };
             let connected = tokio::select! {
                 _ = stopped.changed() => break,

@@ -21,6 +21,7 @@ const PORT_BYTES: usize = 2;
 type RawNode = i64;
 type RawListener = i64;
 type LoginStart = unsafe extern "C" fn(*const c_char) -> RawNode;
+pub(super) type Dial = unsafe extern "C" fn(RawNode, *const c_char) -> c_int;
 pub(super) type LoginPoll = unsafe extern "C" fn(RawNode, *mut u8, usize) -> c_int;
 
 pub(super) struct Api {
@@ -30,7 +31,8 @@ pub(super) struct Api {
     pub close: unsafe extern "C" fn(RawNode),
     pub outage_epoch: Option<unsafe extern "C" fn(RawNode) -> u64>,
     pub refresh_route: Option<unsafe extern "C" fn(RawNode)>,
-    pub dial: unsafe extern "C" fn(RawNode, *const c_char) -> c_int,
+    pub dial: Dial,
+    pub dial_fast: Option<Dial>,
     pub listen: unsafe extern "C" fn(RawNode, u16) -> RawListener,
     pub accept: unsafe extern "C" fn(RawListener, *mut u8) -> c_int,
     pub close_listener: unsafe extern "C" fn(RawListener),
@@ -71,6 +73,7 @@ impl Api {
             outage_epoch: symbol(library, c"zdesk_tsnet_outage_epoch").ok(),
             refresh_route: symbol(library, c"zdesk_tsnet_refresh_route").ok(),
             dial: symbol(library, c"zdesk_tsnet_dial")?,
+            dial_fast: symbol(library, c"zdesk_tsnet_dial_fast").ok(),
             listen: symbol(library, c"zdesk_tsnet_listen")?,
             accept: symbol(library, c"zdesk_tsnet_accept")?,
             close_listener: symbol(library, c"zdesk_tsnet_close_listener")?,

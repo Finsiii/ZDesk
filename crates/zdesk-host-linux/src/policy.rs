@@ -54,6 +54,40 @@ pub struct Policy {
     low: u8,
 }
 
+#[derive(Default)]
+pub struct NetworkBudget {
+    level: usize,
+    congested: u8,
+    clean: u8,
+}
+
+impl NetworkBudget {
+    pub fn observe(&mut self, fraction_lost: u8) {
+        if fraction_lost >= 13 {
+            self.clean = 0;
+            self.congested += 1;
+            if self.congested == 2 {
+                self.level = (self.level + 1).min(2);
+                self.congested = 0;
+            }
+        } else if fraction_lost <= 2 {
+            self.congested = 0;
+            self.clean += 1;
+            if self.clean == 6 {
+                self.level = self.level.saturating_sub(1);
+                self.clean = 0;
+            }
+        } else {
+            self.congested = 0;
+            self.clean = 0;
+        }
+    }
+
+    pub fn bitrate(&self, ceiling: u32) -> u32 {
+        (ceiling * [100, 75, 55][self.level] / 100).max(250)
+    }
+}
+
 impl Policy {
     pub fn new(profile: Profile, fps: u16, bitrate: u32) -> Self {
         let ceiling = match profile {
@@ -205,6 +239,21 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_loss_lowers_bitrate_and_a_clean_route_restores_it() {
+        let mut network = NetworkBudget::default();
+        network.observe(25);
+        assert_eq!(network.bitrate(3000), 3000);
+        network.observe(20);
+        assert_eq!(network.bitrate(3000), 2250);
+        for _ in 0..5 {
+            network.observe(0);
+        }
+        assert_eq!(network.bitrate(3000), 2250);
+        network.observe(0);
+        assert_eq!(network.bitrate(3000), 3000);
+    }
 
     #[test]
     fn on_battery_budget_uses_distinct_entry_and_exit_thresholds() {

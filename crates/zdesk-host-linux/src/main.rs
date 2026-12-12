@@ -158,6 +158,8 @@ struct Serve {
     profile: policy::Profile,
 }
 
+const RECOVERED_HOST_ENV: &str = "ZDESK_RECOVERED_HOST";
+
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -174,6 +176,7 @@ fn main() -> Result<()> {
         tracing::info!("restarting the embedded Tailscale host transport");
         return Err(std::process::Command::new(std::env::current_exe()?)
             .args(std::env::args_os().skip(1))
+            .env(RECOVERED_HOST_ENV, "1")
             .exec())
         .context("restart the ZDesk host after the network changed");
     }
@@ -673,6 +676,13 @@ async fn serve(
             .await;
             tasks.spawn(dashboard.run(stopped.clone()));
             None
+        } else if invite.image.is_some()
+            && std::env::var_os(RECOVERED_HOST_ENV).as_deref() == Some("1".as_ref())
+        {
+            tracing::info!(
+                "paired devices are ready; the previous QR image expired during host recovery"
+            );
+            None
         } else {
             invite.show(&server, address)?;
             Some((invite, address))
@@ -910,7 +920,9 @@ async fn stream(
             .zip(media_origin_us)
             .map(|(clock, origin)| clock.saturating_sub(origin))
     };
-    let mut capture = media::spawn(source, settings);
+    let packet_loss = (peer.connection_type != zdesk_core::rtc::ConnectionType::Lan)
+        .then(|| peer.subscribe_packet_loss());
+    let mut capture = media::spawn(source, settings, packet_loss);
     let mut audio = audio_source
         .filter(|_| peer.has_audio())
         .map(audio::Source::capture);

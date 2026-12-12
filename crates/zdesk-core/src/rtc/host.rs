@@ -16,7 +16,10 @@ use webrtc::{
     },
     media::Sample,
     peer_connection::sdp::session_description::RTCSessionDescription,
-    rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
+    rtcp::{
+        payload_feedbacks::picture_loss_indication::PictureLossIndication,
+        receiver_report::ReceiverReport,
+    },
     rtp::{
         codecs::h264::H264Payloader,
         packetizer::{Packetizer, new_packetizer},
@@ -58,6 +61,7 @@ pub struct HostSession {
     input: Arc<InputQueue>,
     input_closed: watch::Receiver<bool>,
     picture_lost: watch::Receiver<u64>,
+    packet_loss: watch::Receiver<Option<u8>>,
     stats: Option<watch::Sender<Bytes>>,
     pub connection_type: ConnectionType,
     pub format: VideoFormat,
@@ -161,13 +165,32 @@ impl HostSession {
             .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
             .await?;
         let (picture_tx, picture_lost) = watch::channel(0u64);
+        let (loss_tx, packet_loss) = watch::channel(None);
         tokio::spawn(async move {
+            let mut last_sequence = None;
             while let Ok((packets, _)) = sender.read_rtcp().await {
                 if packets
                     .iter()
                     .any(|p| p.as_any().is::<PictureLossIndication>())
                 {
                     picture_tx.send_modify(|count| *count = count.wrapping_add(1));
+                }
+                let reports = packets
+                    .iter()
+                    .filter_map(|packet| packet.as_any().downcast_ref::<ReceiverReport>());
+                let ssrc = sender
+                    .get_parameters()
+                    .await
+                    .encodings
+                    .first()
+                    .map(|encoding| encoding.ssrc);
+                for report in reports.flat_map(|packet| &packet.reports) {
+                    if Some(report.ssrc) == ssrc
+                        && Some(report.last_sequence_number) != last_sequence
+                    {
+                        last_sequence = Some(report.last_sequence_number);
+                        loss_tx.send_replace(Some(report.fraction_lost));
+                    }
                 }
             }
         });
@@ -275,6 +298,7 @@ impl HostSession {
             input,
             input_closed,
             picture_lost,
+            packet_loss,
             stats,
             connection_type,
             format,
@@ -283,6 +307,10 @@ impl HostSession {
 
     pub async fn send_frame(&mut self, encoded: Bytes, since_previous: Duration) -> Result<()> {
         self.send_frame_at(encoded, since_previous, None).await
+    }
+
+    pub fn subscribe_packet_loss(&self) -> watch::Receiver<Option<u8>> {
+        self.packet_loss.clone()
     }
 
     pub async fn send_frame_at(

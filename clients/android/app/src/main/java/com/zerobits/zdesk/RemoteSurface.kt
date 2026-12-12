@@ -23,7 +23,7 @@ internal class RemoteSurface(
     private val releaseShortcutModifiers: () -> Unit,
 ) : FrameLayout(context) {
     private val surface = SurfaceView(context)
-    var trackpad = false
+    var trackpad = true
     var sensitivity = 1.25f
     var control = false
     private var zoom = 1f

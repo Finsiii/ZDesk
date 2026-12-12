@@ -18,7 +18,7 @@ use zdesk_core::protocol::VideoFormat;
 
 use crate::{
     pacing,
-    policy::{Budget, Policy, PressureMeter, Profile},
+    policy::{Budget, NetworkBudget, Policy, PressureMeter, Profile},
     portal::PipeWireStream,
     x11::{Monitor, MonitorUnavailable, MonitorWatch},
 };
@@ -86,7 +86,11 @@ pub fn installed_features() -> Vec<(&'static str, bool)> {
         .collect()
 }
 
-pub fn spawn(source: Source, settings: Settings) -> Capture {
+pub fn spawn(
+    source: Source,
+    settings: Settings,
+    packet_loss: Option<watch::Receiver<Option<u8>>>,
+) -> Capture {
     let (sender, frames) = mpsc::channel(2);
     let keyframe = Arc::new(AtomicBool::new(false));
     let requested = Arc::clone(&keyframe);
@@ -103,7 +107,7 @@ pub fn spawn(source: Source, settings: Settings) -> Capture {
                 &sender,
                 &requested,
                 Arc::clone(&pacing_worker),
-                &publish,
+                (&publish, packet_loss.clone()),
                 &mut last_sample,
             )
         };
@@ -178,7 +182,10 @@ fn capture(
     sender: &mpsc::Sender<Result<EncodedFrame>>,
     requested: &AtomicBool,
     pacing: Arc<pacing::Control>,
-    publish: &watch::Sender<Option<EncoderStatus>>,
+    (publish, packet_loss): (
+        &watch::Sender<Option<EncoderStatus>>,
+        Option<watch::Receiver<Option<u8>>>,
+    ),
     last_sample: &mut Option<Instant>,
 ) -> Result<()> {
     gst::init()?;
@@ -249,6 +256,7 @@ fn capture(
                     requested,
                     (publish, status),
                     last_sample,
+                    packet_loss,
                 );
             }
             Err(error) if error.is::<PipeWireLinkLost>() => return Err(error),
@@ -371,6 +379,7 @@ impl RunningCapture {
         requested: &AtomicBool,
         (publish, mut status): (&watch::Sender<Option<EncoderStatus>>, EncoderStatus),
         last_sample: &mut Option<Instant>,
+        mut packet_loss: Option<watch::Receiver<Option<u8>>>,
     ) -> Result<()> {
         let adaptive = settings.profile != Profile::Fixed;
         let mutable_bitrate = self
@@ -389,18 +398,30 @@ impl RunningCapture {
         let mut last_poll = last_frame;
         let mut last_battery_poll = last_frame;
         let mut budget = policy.budget();
+        let mut network = NetworkBudget::default();
         while !sender.is_closed() {
             check_bus(&self.pipeline)?;
-            if adaptive && last_poll.elapsed() >= Duration::from_secs(1) {
+            if (adaptive || packet_loss.is_some()) && last_poll.elapsed() >= Duration::from_secs(1)
+            {
                 last_poll = Instant::now();
-                if last_battery_poll.elapsed() >= Duration::from_secs(5) {
+                if adaptive && last_battery_poll.elapsed() >= Duration::from_secs(5) {
                     last_battery_poll = last_poll;
                     policy.update_battery(settings.profile);
                 }
-                if let Some(sample) = pressure.sample() {
+                if adaptive && let Some(sample) = pressure.sample() {
                     policy.observe(sample);
                 }
-                let next = policy.budget();
+                let mut next = policy.budget();
+                let recent_loss = packet_loss
+                    .as_mut()
+                    .filter(|loss| matches!(loss.has_changed(), Ok(true)))
+                    .and_then(|loss| *loss.borrow_and_update());
+                if let Some(loss) = recent_loss {
+                    network.observe(loss);
+                }
+                if mutable_bitrate {
+                    next.bitrate = network.bitrate(next.bitrate);
+                }
                 if next != budget {
                     if mutable_bitrate && next.bitrate != budget.bitrate {
                         self.encoder.set_property("bitrate", next.bitrate);
@@ -413,6 +434,7 @@ impl RunningCapture {
                         fps = next.fps,
                         requested_kbps = next.bitrate,
                         applied_kbps = status.budget.bitrate,
+                        loss_percent = ?recent_loss.map(|value| f32::from(value) * 100.0 / 256.0),
                         "updated streaming budget"
                     );
                     budget = next;

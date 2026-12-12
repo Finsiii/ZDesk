@@ -153,16 +153,18 @@ impl Route {
         identity: &Identity,
         profile: &str,
         height: u16,
+        fast: bool,
     ) -> Result<ClientSession> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(node) = &self.tailscale {
             let pinned = decode_certificate(profile)?;
-            let (stream, overlay) = node.open_session_with_attempts(self.address, 1).await?;
+            let (stream, overlay) = node.open_session_once(self.address, fast).await?;
             return ClientSession::connect_overlay_requested(
                 stream, identity, pinned, overlay, height,
             )
             .await;
         }
+        let _ = fast;
         ClientSession::connect_profile_requested(self.address, identity, profile, height).await
     }
 
@@ -170,13 +172,15 @@ impl Route {
         &self,
         identity: &Identity,
         profile: &str,
+        fast: bool,
     ) -> Result<WorkspaceSession> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(node) = &self.tailscale {
             let pinned = decode_certificate(profile)?;
-            let (stream, overlay) = node.open_session_with_attempts(self.address, 1).await?;
+            let (stream, overlay) = node.open_session_once(self.address, fast).await?;
             return WorkspaceSession::connect_overlay(stream, identity, pinned, overlay).await;
         }
+        let _ = fast;
         WorkspaceSession::connect_profile(self.address, identity, profile).await
     }
 

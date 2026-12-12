@@ -159,7 +159,16 @@ fi
 if [[ "$pair_qr" == 1 ]]; then
     grep -q 'a new ZDesk device was paired over Tailscale' "$fixture/host.log"
     grep -q '"control":true' "$fixture/host.paired.json"
-    printf 'Waydroid scanned a real QR and opened the embedded Tailscale session automatically\n'
+    grep 'Pairing confirmed=true' "$fixture/android.log"
+    printf '%s scanned a real QR and opened the embedded Tailscale session automatically\n' "$device_label"
+fi
+pointer_option() {
+    if ! tap_ui text Options 2>/dev/null; then tap_ui content-desc Options; fi
+    tap_ui text "$1"
+}
+if [[ "${ZDESK_TEST_TRACKPAD_DEFAULT:-0}" == 1 ]]; then
+    pointer_option 'Direct touch'
+    printf '%s defaulted to Trackpad\n' "$device_label"
 fi
 if [[ "$pair_qr" == 1 ]]; then tap_ui content-desc 'Remote desktop'; fi
 "${adb[@]}" shell input keyevent KEYCODE_Z KEYCODE_ENTER
@@ -242,6 +251,10 @@ check_host_outage() {
 if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
     check_host_outage 2
     if [[ "$host_outage" == 1 ]]; then check_host_outage 3; fi
+fi
+if [[ "${ZDESK_TEST_TRACKPAD_DEFAULT:-0}" == 1 ]]; then
+    pointer_option Trackpad
+    printf '%s retained its selected pointer mode across the session change\n' "$device_label"
 fi
 "${adb[@]}" shell input keyevent KEYCODE_HOME
 for _ in {1..50}; do

@@ -51,6 +51,10 @@ impl Recovery {
         *self.online.borrow()
     }
 
+    pub(crate) fn fast_dial(&self) -> bool {
+        !self.attempt.is_multiple_of(3)
+    }
+
     pub(crate) async fn wait_online(&mut self, stop: &mut watch::Receiver<bool>) -> bool {
         if *stop.borrow() {
             return false;
@@ -82,7 +86,7 @@ impl Recovery {
     }
 
     pub(crate) async fn next_attempt(&mut self, stop: &mut watch::Receiver<bool>) -> bool {
-        let delay = retry_delay(self.attempt.min(4));
+        let delay = retry_delay(self.attempt.min(3));
         self.attempt = self.attempt.saturating_add(1);
         tokio::select! {
             biased;
@@ -99,7 +103,7 @@ impl Recovery {
         stop: &mut watch::Receiver<bool>,
     ) -> bool {
         if provider == Provider::Tailscale
-            && self.attempt % 4 == 2
+            && self.attempt == 3
             && self.is_online()
             && let Some(route) = route
         {

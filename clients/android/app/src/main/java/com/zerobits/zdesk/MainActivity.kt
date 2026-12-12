@@ -152,6 +152,7 @@ class MainActivity : ComponentActivity() {
     private var audioFailed by mutableStateOf(false)
     private var appearance by mutableStateOf(AppAppearance.Dark)
     private var pointerSensitivity by mutableStateOf(1.25f)
+    private var trackpadMode by mutableStateOf(true)
     private var streamHeight by mutableStateOf(0)
     private var heldModifiers by mutableStateOf(setOf<Int>())
     private val decoder = SurfaceDecoder()
@@ -196,6 +197,7 @@ class MainActivity : ComponentActivity() {
         appearance = AppAppearance.entries.firstOrNull { it.name == savedAppearance } ?: AppAppearance.Dark
         pointerSensitivity = getPreferences(MODE_PRIVATE).getFloat("pointer_sensitivity", 1.25f)
             .takeIf { it.isFinite() }?.coerceIn(0.5f, 2.5f) ?: 1.25f
+        trackpadMode = getPreferences(MODE_PRIVATE).getBoolean("trackpad_mode", true)
         val savedHeight = getPreferences(MODE_PRIVATE).getInt("stream_height", 0)
         streamHeight = StreamResolution.choices.firstOrNull { it.height == savedHeight && it.supported() }?.height ?: 0
         setContent {
@@ -630,7 +632,11 @@ class MainActivity : ComponentActivity() {
                 return
             }
             if (scanned.path == ConnectionPath.Tailscale) monitorTailscaleNetwork()
+            val started = android.os.SystemClock.elapsedRealtime()
             val error = withContext(Dispatchers.IO) { NativeCore.redeemPairing(identityPath, value) }
+            if (BuildConfig.DEBUG) {
+                Log.i("ZDesk", "Pairing confirmed=${error == null} path=${scanned.path} elapsedMs=${android.os.SystemClock.elapsedRealtime() - started}")
+            }
             if (error != null) {
                 notice = error
                 return
@@ -768,7 +774,6 @@ class MainActivity : ComponentActivity() {
             "tailscale" -> description.tailscalePathLabel?.let { "Tailscale · $it" } ?: "Tailscale session"
             else -> "LAN session"
         }
-        var trackpad by remember { mutableStateOf(false) }
         var keyboard by remember { mutableStateOf(false) }
         var imeWasVisible by remember { mutableStateOf(false) }
         var shortcuts by remember { mutableStateOf(false) }
@@ -795,7 +800,8 @@ class MainActivity : ComponentActivity() {
             desktopFullscreen = !desktopFullscreen
         }
         val togglePointer = {
-            trackpad = !trackpad
+            trackpadMode = !trackpadMode
+            getPreferences(MODE_PRIVATE).edit().putBoolean("trackpad_mode", trackpadMode).apply()
             send(RELEASE)
         }
         val keyboardLabel = if (keyboard) "Hide keyboard" else "Show keyboard"
@@ -827,7 +833,7 @@ class MainActivity : ComponentActivity() {
                         gestures = true
                     })
                     if (description.control) {
-                        DropdownMenuItem(text = { Text(if (trackpad) "Direct touch" else "Trackpad") },
+                        DropdownMenuItem(text = { Text(if (trackpadMode) "Direct touch" else "Trackpad") },
                             onClick = { togglePointer(); controls = false })
                         DropdownMenuItem(text = { Text(keyboardLabel) },
                             onClick = { keyboard = !keyboard; controls = false })
@@ -945,7 +951,7 @@ class MainActivity : ComponentActivity() {
                         },
                         update = {
                             it.control = description.control
-                            it.trackpad = trackpad
+                            it.trackpad = trackpadMode
                             it.sensitivity = pointerSensitivity
                         },
                     )

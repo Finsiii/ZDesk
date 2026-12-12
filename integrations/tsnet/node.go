@@ -232,8 +232,8 @@ func (n *node) close() {
 	n.lock.Close()
 }
 
-func (n *node) dial(addr netip.AddrPort) (int, error) {
-	ctx, stop := context.WithTimeout(n.ctx, dialTimeout)
+func (n *node) dial(addr netip.AddrPort, deadline time.Duration) (int, error) {
+	ctx, stop := context.WithTimeout(n.ctx, deadline)
 	defer stop()
 	conn, err := n.server.Dial(ctx, "tcp4", addr.String())
 	if err != nil {

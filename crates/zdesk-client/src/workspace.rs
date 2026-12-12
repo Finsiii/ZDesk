@@ -97,7 +97,7 @@ pub(crate) fn open(
                     Some(active) => active,
                     vacant => vacant.insert(Route::start(provider, address, config.clone()).await?),
                 };
-                active.workspace(&identity, &profile).await
+                active.workspace(&identity, &profile, recovery.fast_dial()).await
             };
             let connected = tokio::select! {
                 _ = stopped.changed() => break,
