@@ -10,6 +10,7 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
+#include <utility>
 
 namespace {
 constexpr int statusIntervalMs = 1800;
@@ -30,7 +31,7 @@ DashboardController::DashboardController(QObject *parent)
       m_socketPath(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/zdesk-dashboard/host.sock") {
     const QSettings settings;
     m_account = settings.value("account", "legacy").toString();
-    if (accountConfig(m_account).isEmpty() || !QFileInfo::exists(configFile()))
+    if (!m_account.isEmpty() && !QFileInfo::exists(configFile()))
         m_account = "legacy";
     m_transport = settings.value("transport", QFileInfo::exists(configFile()) ? "tailnet" : "lan").toString();
     m_scope = settings.value("scope", "share").toString();
@@ -43,6 +44,7 @@ DashboardController::DashboardController(QObject *parent)
     m_service.setStandardOutputFile(QProcess::nullDevice());
     m_service.setStandardErrorFile(QProcess::nullDevice());
     m_login.setStandardErrorFile(QProcess::nullDevice());
+    m_removal.setStandardOutputFile(QProcess::nullDevice());
 
     connect(&m_poll, &QTimer::timeout, this, &DashboardController::refresh);
     connect(&m_deadline, &QTimer::timeout, this, &DashboardController::unavailable);
@@ -54,6 +56,12 @@ DashboardController::DashboardController(QObject *parent)
     connect(&m_service, &QProcess::finished, this, [this](int code) { serviceFinished(code); });
     connect(&m_service, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) serviceFinished(1);
+    });
+    connect(&m_removal, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        finishRemoval(code == 0 && status == QProcess::NormalExit);
+    });
+    connect(&m_removal, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finishRemoval(false);
     });
     connect(&m_login, &QProcess::readyReadStandardOutput, this, &DashboardController::readLogin);
     connect(&m_login, &QProcess::stateChanged, this, &DashboardController::changed);
@@ -90,6 +98,19 @@ QString DashboardController::accountConfig(const QString &account) const {
     const auto folder = m_config + "/tailscale-accounts/" + account;
     if (QFileInfo(folder).isSymLink()) return {};
     return folder + "/host-tailscale.json";
+}
+
+QString DashboardController::legacyRunningAccount() const {
+    QFile settings(m_config + "/dashboard-host.env");
+    if (settings.open(QIODevice::ReadOnly)) {
+        constexpr auto prefix = "ZDESK_DASHBOARD_ACCOUNT=";
+        for (const auto &line : settings.read(4096).split('\n')) {
+            if (!line.startsWith(prefix)) continue;
+            auto id = QString::fromUtf8(line.mid(qstrlen(prefix)).trimmed());
+            if (id == "legacy" || isAccountId(id)) return id;
+        }
+    }
+    return "legacy";
 }
 
 QVariantList DashboardController::accounts() const {
@@ -151,7 +172,7 @@ void DashboardController::refresh() {
 }
 
 void DashboardController::start() {
-    if (m_state != "offline" || loginBusy() || m_service.state() != QProcess::NotRunning) return;
+    if (m_state != "offline" || loginBusy() || removeBusy() || m_service.state() != QProcess::NotRunning) return;
     if (m_transport == "tailnet" && !QFileInfo::exists(configFile())) {
         setMessage(tr("Sign in to Tailscale before starting an Internet host."), true);
         return;
@@ -202,11 +223,17 @@ void DashboardController::stop() {
 void DashboardController::serviceFinished(int code) {
     if (m_state == "stopping" && code == 0) {
         unavailable();
-        setMessage({});
+        if (removeBusy()) beginRemoval();
+        else setMessage({});
     } else if (code != 0) {
         m_starting.invalidate();
         unavailable();
-        setMessage(tr("Could not control the ZDesk user service. Check the service log for details."), true);
+        if (removeBusy()) {
+            m_removingAccount.clear();
+            setMessage(tr("Could not stop the host. The account is still saved."), true, Tailscale);
+        } else {
+            setMessage(tr("Could not control the ZDesk user service. Check the service log for details."), true);
+        }
         refresh();
     } else if (m_state == "starting") {
         if (m_visible) m_poll.start();
@@ -265,6 +292,8 @@ void DashboardController::readResponse() {
     const bool deviceAdded = m_paired < reply.value("paired").toInt();
     m_state = "online";
     m_liveTransport = reply.value("transport").toString();
+    m_liveAccount = reply.value("tailnet_account").toString();
+    if (m_liveTransport == "tailnet" && m_liveAccount.isEmpty()) m_liveAccount = legacyRunningAccount();
     m_address = reply.value("address").toString();
     m_fileRoot = reply.value("file_root").toString();
     m_paired = reply.value("paired").toInt();
@@ -289,6 +318,7 @@ void DashboardController::unavailable() {
     const bool startupFailed = m_state == "starting";
     const bool hostLost = m_state == "online";
     m_state = "offline";
+    m_liveAccount.clear();
     m_address.clear();
     m_fileRoot.clear();
     m_inUse = false;
@@ -302,14 +332,14 @@ void DashboardController::unavailable() {
 }
 
 void DashboardController::signIn() {
-    if (loginBusy() || m_state != "offline") return;
+    if (loginBusy() || removeBusy() || m_state != "offline") return;
     if (!QFileInfo::exists(configFile())) return;
     m_verified = false;
     startLogin(configFile(), "zdesk-host");
 }
 
 void DashboardController::addAccount(const QString &name, const QString &key, bool keyMode) {
-    if (loginBusy() || (m_state != "offline" && m_state != "online")) return;
+    if (loginBusy() || removeBusy() || (m_state != "offline" && m_state != "online")) return;
     const auto enteredName = name.trimmed();
     const auto label = enteredName.isEmpty() ? tr("Account %1").arg(accounts().size() + 1) : enteredName;
     const auto authKey = key.trimmed();
@@ -339,7 +369,7 @@ void DashboardController::addAccount(const QString &name, const QString &key, bo
 }
 
 void DashboardController::useAccount(const QString &account) {
-    if (loginBusy() || (m_state != "offline" && m_state != "online")
+    if (loginBusy() || removeBusy() || (m_state != "offline" && m_state != "online")
         || m_service.state() != QProcess::NotRunning || m_account == account
         || !QFileInfo::exists(accountConfig(account))) return;
     const bool restart = m_state == "online" && m_liveTransport == "tailnet";
@@ -351,6 +381,43 @@ void DashboardController::useAccount(const QString &account) {
     selectAccount(account);
     if (restart) startService("restart");
     setMessage(restart ? tr("Restarting the host with the selected account.") : tr("Account selected."), false, Tailscale);
+}
+
+void DashboardController::removeAccount(const QString &account) {
+    if (loginBusy() || removeBusy() || (m_state != "offline" && m_state != "online")
+        || m_service.state() != QProcess::NotRunning || !QFileInfo::exists(accountConfig(account))) return;
+    m_removingAccount = account;
+    if (runningAccount() == account) {
+        stop();
+        setMessage(tr("Stopping the host before removing its account."), false, Tailscale);
+    } else {
+        beginRemoval();
+    }
+}
+
+void DashboardController::beginRemoval() {
+    setMessage(tr("Removing account…"), false, Tailscale);
+    m_removal.start(binary("zdesk-host"), {"tailscale-forget", "--account", m_removingAccount});
+}
+
+void DashboardController::finishRemoval(bool success) {
+    if (m_removingAccount.isEmpty()) return;
+    const auto account = std::exchange(m_removingAccount, {});
+    const auto error = m_removal.readAllStandardError();
+    if (!success) {
+        setMessage(error.contains("The Tailscale account is in use")
+            ? tr("This account is in use by another ZDesk host. Stop that host and try again.")
+            : tr("Could not remove the local Tailscale account."), true, Tailscale);
+        return;
+    }
+    QSettings settings;
+    settings.remove("accountNames/" + account);
+    if (m_account == account) {
+        m_account.clear();
+        m_verified = false;
+        settings.setValue("account", m_account);
+    }
+    setMessage(tr("Account removed."), false, Tailscale);
 }
 
 void DashboardController::selectAccount(const QString &account) {

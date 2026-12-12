@@ -146,6 +146,7 @@ ApplicationWindow {
     component Action: Button {
         id: action
         property bool primary: false
+        property bool destructive: false
         implicitHeight: 38
         implicitWidth: caption.implicitWidth + 26
         hoverEnabled: true
@@ -156,7 +157,8 @@ ApplicationWindow {
             id: caption
             text: action.text
             font: action.font
-            color: action.primary ? window.accentInk : window.accent
+            color: action.destructive ? (action.primary ? "#450d10" : window.attention)
+                : action.primary ? window.accentInk : window.accent
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight
@@ -165,7 +167,8 @@ ApplicationWindow {
         background: Rectangle {
             radius: 8
             color: action.primary
-                ? (action.down ? "#94a5eb" : action.hovered ? "#bac7ff" : window.accent)
+                ? (action.destructive ? window.attention
+                    : action.down ? "#94a5eb" : action.hovered ? "#bac7ff" : window.accent)
                 : (action.down ? "#343f58" : action.hovered ? window.raised : "transparent")
             border.color: action.activeFocus ? (action.primary ? window.accentInk : window.accent) : "transparent"
             opacity: action.enabled ? 1 : 0.4
@@ -334,7 +337,7 @@ ApplicationWindow {
                 ColumnLayout {
                     id: content
                     width: Math.min(parent.width - 56, 820)
-                    x: Math.min(36, (parent.width - width) / 2)
+                    anchors.horizontalCenter: parent.horizontalCenter
                     y: 27
                     spacing: 18
 
@@ -355,7 +358,7 @@ ApplicationWindow {
                             visible: window.page === 2
                             text: qsTr("Add account")
                             primary: true
-                            enabled: !host.loginBusy && (window.online || window.offline)
+                            enabled: !host.loginBusy && !host.removeBusy && (window.online || window.offline)
                             onClicked: {
                                 accountDialog.method = 0
                                 accountName.clear()
@@ -404,7 +407,7 @@ ApplicationWindow {
                                     Action {
                                         text: window.online ? qsTr("Stop host") : qsTr("Start host")
                                         primary: !window.online
-                                        enabled: (window.online || window.offline) && !host.loginBusy
+                                        enabled: (window.online || window.offline) && !host.loginBusy && !host.removeBusy
                                         onClicked: window.online ? stopDialog.open() : host.start()
                                     }
                                 }
@@ -518,7 +521,8 @@ ApplicationWindow {
                             }
                             Body { text: host.auth; Layout.fillWidth: true }
                             Action {
-                                visible: window.offline && host.accounts.length > 0 && !host.loginBusy
+                                visible: window.offline && host.account.length > 0 && host.accounts.length > 0
+                                    && !host.loginBusy && !host.removeBusy
                                 text: qsTr("Check sign-in")
                                 onClicked: host.signIn()
                             }
@@ -551,21 +555,31 @@ ApplicationWindow {
                                                 text: modelData.name
                                             }
                                             Body {
-                                                visible: modelData.id === host.account
-                                                text: qsTr("Selected")
+                                                visible: modelData.id === host.account || modelData.id === host.runningAccount
+                                                text: modelData.id === host.runningAccount ? qsTr("In use") : qsTr("Selected")
                                             }
                                             Action {
                                                 visible: modelData.id !== host.account
-                                                enabled: !host.loginBusy && (window.online || window.offline)
+                                                enabled: !host.loginBusy && !host.removeBusy && (window.online || window.offline)
                                                 text: qsTr("Use account")
                                                 onClicked: {
-                                                    if (window.online && host.transport === "tailnet") {
+                                                    if (host.runningAccount.length > 0) {
                                                         switchDialog.targetId = modelData.id
                                                         switchDialog.targetName = modelData.name
                                                         switchDialog.open()
                                                     } else {
                                                         host.useAccount(modelData.id)
                                                     }
+                                                }
+                                            }
+                                            Action {
+                                                text: qsTr("Remove")
+                                                destructive: true
+                                                enabled: !host.loginBusy && !host.removeBusy && (window.online || window.offline)
+                                                onClicked: {
+                                                    removeDialog.targetId = modelData.id
+                                                    removeDialog.targetName = modelData.name
+                                                    removeDialog.open()
                                                 }
                                             }
                                         }
@@ -680,6 +694,41 @@ ApplicationWindow {
                     onClicked: {
                         host.useAccount(switchDialog.targetId)
                         switchDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Sheet {
+        id: removeDialog
+        property string targetId
+        property string targetName
+        title: qsTr("Remove Tailscale account?")
+        width: 392
+        contentItem: ColumnLayout {
+            spacing: 12
+            Body {
+                Layout.fillWidth: true
+                text: qsTr("Remove %1 and its local sign-in data from ZDesk?").arg(removeDialog.targetName)
+            }
+            Body {
+                visible: host.runningAccount === removeDialog.targetId
+                Layout.fillWidth: true
+                color: window.attention
+                text: qsTr("The host will stop and active sessions will disconnect.")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Action { text: qsTr("Cancel"); onClicked: removeDialog.close() }
+                Action {
+                    text: qsTr("Remove account")
+                    primary: true
+                    destructive: true
+                    onClicked: {
+                        host.removeAccount(removeDialog.targetId)
+                        removeDialog.close()
                     }
                 }
             }

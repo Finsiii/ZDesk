@@ -1,3 +1,4 @@
+mod account_removal;
 mod audio;
 mod dashboard;
 mod enroll;
@@ -79,6 +80,11 @@ enum Command {
         /// Read a Tailscale auth key over stdin to enroll a new account.
         #[arg(long, requires = "json")]
         auth_key_stdin: bool,
+    },
+    /// Remove a dashboard Tailscale account and its local node state.
+    TailscaleForget {
+        #[arg(long)]
+        account: String,
     },
     Serve(Box<Serve>),
 }
@@ -192,6 +198,13 @@ async fn main() -> Result<()> {
             } else {
                 enroll::run(&config, &hostname, json).await?;
             }
+        }
+        Command::TailscaleForget { account } => {
+            let identity = pairing::default_identity_path()?;
+            let directory = identity
+                .parent()
+                .context("Invalid ZDesk configuration path")?;
+            account_removal::forget(directory, &account)?;
         }
         Command::Probe { x11_display } => {
             gstreamer::init()?;
@@ -513,6 +526,14 @@ async fn serve(
     let managed_dashboard = invite
         .as_ref()
         .is_some_and(|invite| invite.dashboard_socket.is_some());
+    let tailnet_account = tailnet.as_ref().map(|(path, _)| {
+        path.parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| account_removal::is_profile_id(name))
+            .unwrap_or("legacy")
+            .to_owned()
+    });
     if let Some(internet) = internet {
         let registration = internet.run(
             server.clone(),
@@ -569,8 +590,14 @@ async fn serve(
             let Authentication::Pairing(pairs) = &server else {
                 anyhow::bail!("dashboard pairing unavailable");
             };
-            let dashboard =
-                dashboard::Control::bind(socket, invite, address, pairs.clone(), session.clone())?;
+            let dashboard = dashboard::Control::bind(
+                socket,
+                invite,
+                address,
+                tailnet_account,
+                pairs.clone(),
+                session.clone(),
+            )?;
             tasks.spawn(dashboard.run(stopped.clone()));
             None
         } else {

@@ -23,6 +23,8 @@ class DashboardController final : public QObject {
     Q_PROPERTY(QString auth READ auth NOTIFY changed)
     Q_PROPERTY(QVariantList accounts READ accounts NOTIFY changed)
     Q_PROPERTY(QString account READ account NOTIFY changed)
+    Q_PROPERTY(QString runningAccount READ runningAccount NOTIFY changed)
+    Q_PROPERTY(bool removeBusy READ removeBusy NOTIFY changed)
     Q_PROPERTY(bool loginBusy READ loginBusy NOTIFY changed)
     Q_PROPERTY(bool browserReady READ browserReady NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
@@ -44,6 +46,8 @@ public:
     QString auth() const;
     QVariantList accounts() const;
     QString account() const { return m_account; }
+    QString runningAccount() const { return m_state == "online" ? m_liveAccount : QString(); }
+    bool removeBusy() const { return !m_removingAccount.isEmpty(); }
     bool loginBusy() const { return m_login.state() != QProcess::NotRunning; }
     bool browserReady() const { return m_browser.isValid(); }
     QString message() const { return m_message; }
@@ -61,6 +65,7 @@ public:
     Q_INVOKABLE void signIn();
     Q_INVOKABLE void addAccount(const QString &name, const QString &key, bool keyMode);
     Q_INVOKABLE void useAccount(const QString &account);
+    Q_INVOKABLE void removeAccount(const QString &account);
     Q_INVOKABLE void openBrowser();
     Q_INVOKABLE void cancelSignIn();
     Q_INVOKABLE void openClient();
@@ -77,9 +82,12 @@ private:
     void clearSocket();
     void readLogin();
     void serviceFinished(int code);
+    void beginRemoval();
+    void finishRemoval(bool success);
     void setMessage(const QString &message, bool failed = false, Page page = Computer);
     QString configFile() const;
     QString accountConfig(const QString &account) const;
+    QString legacyRunningAccount() const;
     void startLogin(const QString &config, const QString &hostname, QByteArray key = {});
     void startService(const QString &action);
     bool saveServiceSettings(const QString &account);
@@ -91,6 +99,8 @@ private:
     QString m_state = QStringLiteral("offline");
     QString m_transport;
     QString m_account;
+    QString m_liveAccount;
+    QString m_removingAccount;
     QString m_liveTransport;
     QString m_scope;
     QString m_address;
@@ -106,6 +116,7 @@ private:
     QLocalSocket m_socket;
     QProcess m_service;
     QProcess m_login;
+    QProcess m_removal;
     QTimer m_poll;
     QTimer m_deadline;
     QTimer m_loginDeadline;

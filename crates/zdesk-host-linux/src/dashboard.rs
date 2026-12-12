@@ -42,6 +42,7 @@ pub(super) struct Control {
     socket: PathBuf,
     invite: Invite,
     address: SocketAddr,
+    tailnet_account: Option<String>,
     pairing: Arc<PairingHost>,
     session: Arc<Semaphore>,
 }
@@ -51,6 +52,7 @@ impl Control {
         socket: PathBuf,
         invite: Invite,
         address: SocketAddr,
+        tailnet_account: Option<String>,
         pairing: Arc<PairingHost>,
         session: Arc<Semaphore>,
     ) -> Result<Self> {
@@ -77,6 +79,7 @@ impl Control {
             socket,
             invite,
             address,
+            tailnet_account,
             pairing,
             session,
         })
@@ -165,6 +168,7 @@ impl Control {
         Ok(json!({
             "ok": true,
             "transport": if self.invite.tailnet { "tailnet" } else { "lan" },
+            "tailnet_account": self.tailnet_account,
             "address": self.address,
             "paired": paired,
             "in_use": self.session.available_permits() == 0,
