@@ -41,12 +41,31 @@ internal enum class DeviceGlyph {
     Display, Search, Add, Arrow, Chevron, Clock, Settings, Play, Terminal, Folder, Pulse, Shield, Palette,
 }
 
+internal enum class DeviceHealth(val label: String) {
+    Unchecked("Status unchecked"),
+    Reached("Last connection succeeded"),
+    Failed("Last connection had a problem"),
+}
+
 @Composable
-internal fun DeviceList(devices: List<HostDevice>, highlightFirst: Boolean, open: (HostDevice) -> Unit) {
+internal fun DeviceHealthLabel(health: DeviceHealth) {
+    Text(
+        health.label,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (health == DeviceHealth.Failed) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+internal fun DeviceList(
+    devices: List<HostDevice>, highlightFirst: Boolean, health: (HostDevice) -> DeviceHealth, open: (HostDevice) -> Unit,
+) {
     Column {
         devices.forEachIndexed { index, device ->
             val highlighted = index == 0 && highlightFirst
-            DeviceRow(device.title, device.address, DeviceGlyph.Display, highlighted = highlighted) { open(device) }
+            DeviceRow(device.title, device.address, DeviceGlyph.Display, highlighted = highlighted,
+                health = health(device)) { open(device) }
             if (!highlighted && index < devices.lastIndex) DeviceDivider()
         }
     }
@@ -71,6 +90,7 @@ internal fun DeviceRow(
     glyph: DeviceGlyph,
     highlighted: Boolean = false,
     enabled: Boolean = true,
+    health: DeviceHealth? = null,
     action: () -> Unit,
 ) {
     val shape = MaterialTheme.shapes.medium
@@ -93,6 +113,7 @@ internal fun DeviceRow(
                     Text(it, color = muted, style = MaterialTheme.typography.bodyMedium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
+                health?.let { DeviceHealthLabel(it) }
             }
             if (enabled) DeviceIcon(DeviceGlyph.Chevron, Modifier.size(16.dp), muted)
         }

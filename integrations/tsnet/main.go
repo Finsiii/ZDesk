@@ -18,7 +18,7 @@ const (
 	maxConfigLength  = 8192
 	maxAddressLength = 32
 	invalidHandle    = -1
-	dialTimedOut     = -2
+	timedOut         = -2
 )
 
 func main() {}
@@ -41,6 +41,9 @@ func zdesk_tsnet_start(configJSON *C.char, ipv4Out *C.uint8_t) C.int64_t {
 	}
 	node, err := startNode(boundedString(configJSON, maxConfigLength))
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return timedOut
+		}
 		return invalidHandle
 	}
 	writeIPv4(ipv4Out, node.ip)
@@ -84,6 +87,14 @@ func zdesk_tsnet_close(handle C.int64_t) {
 	closeNode(int64(handle))
 }
 
+//export zdesk_tsnet_listener_epoch
+func zdesk_tsnet_listener_epoch(handle C.int64_t) C.uint64_t {
+	if n := findNode(int64(handle)); n != nil {
+		return C.uint64_t(n.listenerEpoch.Load())
+	}
+	return 0
+}
+
 //export zdesk_tsnet_dial
 func zdesk_tsnet_dial(handle C.int64_t, remoteAddress *C.char) C.int {
 	node := findNode(int64(handle))
@@ -94,7 +105,7 @@ func zdesk_tsnet_dial(handle C.int64_t, remoteAddress *C.char) C.int {
 	fd, err := node.dial(addr)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return dialTimedOut
+			return timedOut
 		}
 		return invalidHandle
 	}

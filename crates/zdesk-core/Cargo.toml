@@ -17,6 +17,7 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 webrtc.workspace = true
+zdesk-protocol.workspace = true
 async-trait = "0.1"
 webrtc-util = "0.17.3"
 

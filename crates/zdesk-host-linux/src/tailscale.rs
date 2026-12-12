@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::{
     net::UnixStream,
     sync::{Semaphore, watch},
     task::JoinSet,
+    time::{MissedTickBehavior, interval, sleep},
 };
 use zdesk_core::{
     rtc::{HostSession, OverlayTransport, WorkspaceSession},
@@ -24,14 +25,45 @@ pub(super) async fn serve(
     mut stopped: watch::Receiver<bool>,
 ) -> Result<()> {
     let handshakes = Arc::new(Semaphore::new(4));
+    let port = listener.port();
+    let mut listener_epoch = node.listener_epoch();
+    let mut network = interval(Duration::from_secs(2));
+    network.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
             Some(result) = tasks.join_next() => result?,
-            accepted = listener.accept() => {
-                let (socket, remote) = accepted?;
+            accepted = async {
+                loop {
+                    tokio::select! {
+                        result = listener.accept() => return result,
+                        _ = network.tick() => {
+                            let current = node.listener_epoch();
+                            if current != listener_epoch {
+                                listener_epoch = current;
+                                bail!("host network route restored");
+                            }
+                        }
+                    }
+                }
+            } => {
+                let (socket, remote) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::warn!(%error, "reopening the Tailscale listener");
+                        drop(listener);
+                        let Some(reopened) = reopen_listener(&node, port, &mut stopped).await else {
+                            while let Some(result) = tasks.join_next().await {
+                                result?;
+                            }
+                            return Ok(());
+                        };
+                        listener = reopened;
+                        continue;
+                    }
+                };
                 let Ok(handshake) = handshakes.clone().try_acquire_owned() else { continue };
                 let signaling = signaling.clone();
                 let node = node.clone();
@@ -79,6 +111,29 @@ pub(super) async fn serve(
         result?;
     }
     Ok(())
+}
+
+async fn reopen_listener(
+    node: &Arc<Node>,
+    port: u16,
+    stopped: &mut watch::Receiver<bool>,
+) -> Option<Listener> {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => return None,
+            _ = sleep(delay) => {}
+        }
+        match node.listen(port) {
+            Ok(listener) => {
+                tracing::info!("Tailscale listener restored");
+                return Some(listener);
+            }
+            Err(error) => tracing::debug!(%error, "Tailscale listener reopening deferred"),
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
 }
 
 async fn run_session(

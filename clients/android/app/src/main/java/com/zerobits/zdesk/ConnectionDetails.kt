@@ -13,6 +13,7 @@ internal data class ConnectionDetails(
     val dropped: Long = 0,
     val connectMs: Long = 0,
     val rttUs: Long = 0,
+    val workspaceReplyMs: Long = 0,
     val connectionType: String = "",
     val provider: String = "",
     val tailscalePath: String = "",
@@ -24,6 +25,8 @@ internal data class ConnectionDetails(
 ) {
     val rttLabel: String
         get() = if (rttUs > 0) "RTT ${decimal(rttUs / 1000.0)} ms" else "RTT —"
+
+    val slowNetwork: Boolean get() = rttUs >= 250_000
 
     val tailscalePathLabel: String?
         get() = when (tailscalePath) {
@@ -118,6 +121,7 @@ internal data class ConnectionDetails(
                 dropped = json.optLong("dropped"),
                 connectMs = json.optLong("connect_ms"),
                 rttUs = json.optLong("rtt_us"),
+                workspaceReplyMs = json.optLong("workspace_reply_ms"),
                 connectionType = json.optString("connection_type"),
                 provider = json.optString("provider"),
                 tailscalePath = json.optString("tailscale_path"),

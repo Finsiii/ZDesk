@@ -25,7 +25,7 @@ use webrtc_util::conn::Conn;
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 const DIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
-const DIAL_TIMED_OUT: i32 = -2;
+const BRIDGE_TIMED_OUT: i32 = -2;
 const HOSTED_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const HOSTED_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 pub fn bridge_available() -> bool {
@@ -424,6 +424,13 @@ impl Node {
         let mut ip = [0; 4];
         // The Go bridge consumes the JSON and the output buffer during this call.
         let handle = unsafe { (api.start)(input.as_ptr(), ip.as_mut_ptr()) };
+        if handle == i64::from(BRIDGE_TIMED_OUT) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out waiting for the Tailscale control server",
+            )
+            .into());
+        }
         ensure!(
             handle > 0,
             "Tailscale node could not start. Verify enrollment and the control server."
@@ -439,6 +446,13 @@ impl Node {
 
     pub fn address(&self) -> Ipv4Addr {
         self.address
+    }
+
+    pub fn listener_epoch(&self) -> u64 {
+        self.api.listener_epoch.map_or(0, |epoch| {
+            // The node handle remains owned for the duration of the bridge call.
+            unsafe { epoch(self.handle) }
+        })
     }
 
     pub async fn connect(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
@@ -476,7 +490,7 @@ impl Node {
         let fd = spawn_blocking(move || {
             // The bridge transfers ownership of a new stream descriptor on success.
             let result = unsafe { (node.api.dial)(node.handle, remote.as_ptr()) };
-            if result == DIAL_TIMED_OUT {
+            if result == BRIDGE_TIMED_OUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Tailscale could not reach the host in time",
@@ -554,6 +568,7 @@ impl Node {
         Ok(Listener {
             node: Arc::clone(self),
             handle,
+            port,
             rx,
             _worker: worker,
         })
@@ -570,11 +585,16 @@ impl Drop for Node {
 pub struct Listener {
     node: Arc<Node>,
     handle: i64,
+    port: u16,
     rx: mpsc::Receiver<(std::os::fd::OwnedFd, Ipv4Addr)>,
     _worker: tokio::task::JoinHandle<()>,
 }
 
 impl Listener {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub async fn accept(&mut self) -> Result<(UnixStream, IpAddr)> {
         let (fd, ip) = self.rx.recv().await.context("Tailscale listener closed")?;
         let ip = IpAddr::V4(ip);

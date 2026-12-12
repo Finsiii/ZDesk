@@ -116,7 +116,9 @@ internal fun SessionIconButton(glyph: SessionGlyph, label: String, onClick: () -
 }
 
 @Composable
-internal fun SessionWaiting(deviceName: String, reconnecting: Boolean, cancel: () -> Unit) {
+internal fun SessionWaiting(
+    deviceName: String, reconnecting: Boolean, phoneOnline: Boolean, phoneInternet: Boolean?, cancel: () -> Unit,
+) {
     Column(
         Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -127,10 +129,23 @@ internal fun SessionWaiting(deviceName: String, reconnecting: Boolean, cancel: (
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
         ) {
             DeviceIcon(DeviceGlyph.Display, Modifier.size(66.dp), MaterialTheme.colorScheme.primary)
-            Text(if (reconnecting) "Reconnecting…" else "Connecting…",
-                style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
             Text(
-                if (reconnecting) "Restoring the session with $deviceName." else "Authenticating $deviceName.",
+                when {
+                    !phoneOnline -> "Phone is offline"
+                    reconnecting -> "Reconnecting to the laptop…"
+                    else -> "Connecting…"
+                },
+                color = if (!phoneOnline || reconnecting) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center,
+            )
+            Text(
+                when {
+                    !phoneOnline -> "ZDesk will reconnect when the phone has a network again."
+                    reconnecting && phoneInternet == false ->
+                        "The phone has a network. Android hasn’t verified its internet access. ZDesk will keep trying to reach $deviceName."
+                    reconnecting -> "The phone has a network. ZDesk can’t reach $deviceName yet and will keep trying. The interruption may be at the laptop or along the route."
+                    else -> "Authenticating $deviceName."
+                },
                 textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)

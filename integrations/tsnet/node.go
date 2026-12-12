@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -43,6 +44,8 @@ type node struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	lock   *os.File
+
+	listenerEpoch atomic.Uint64
 }
 
 type listener struct {
@@ -107,6 +110,7 @@ func startNode(raw string) (*node, error) {
 		n.close()
 		return nil, errors.New("the Tailscale node did not receive an overlay IPv4 address")
 	}
+	n.watchDefaultRoute()
 	return n, nil
 }
 

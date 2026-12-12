@@ -11,12 +11,14 @@ export ZDESK_TEST_DISPLAY="${ZDESK_TEST_DISPLAY:-:178}"
 export ZDESK_TSNET_LIBRARY="$PWD/target/tsnet/libzdesk_tsnet.so"
 export NO_COLOR=1
 pair_qr="${ZDESK_TEST_PAIR_QR:-0}"
+host_outage="${ZDESK_TEST_TAILSCALE_HOST_OUTAGE:-0}"
 
 "${adb[@]}" shell getprop ro.product.device | grep -iq waydroid
 source scripts/lib/isolated-x11.sh
 source scripts/lib/waydroid-device-ui.sh
 coordinator=
 app_started=false
+host_suspended=false
 guest_view="/data/local/tmp/zdesk-tsnet-${fixture##*.}.xml"
 external="/sdcard/Android/data/$package/files"
 qr_name="ZDesk-overlay-pair-${fixture##*.}.png"
@@ -24,6 +26,7 @@ qr_path="/sdcard/Download/$qr_name"
 reversed=()
 cleanup() {
     trap - ERR
+    if "$host_suspended"; then kill -CONT "$fixture_host" 2>/dev/null || true; fi
     if "$app_started"; then
         if [[ "$pair_qr" == 1 ]]; then close_pairing_picker || true; fi
         timeout 8 "${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CLEAR_TSNET_FIXTURE" >/dev/null 2>&1 || true
@@ -78,26 +81,39 @@ done
 "${adb[@]}" shell rm -f "$external/zdesk-tsnet-fixture.json" "$external/zdesk-tsnet-fixture.cert"
 grep -Eq '^[A-Za-z0-9+/]+$' "$fixture/client.cert"
 
+qr_options=()
 if [[ "$pair_qr" == 1 ]]; then
     mkdir "$fixture/shared"
     printf 'Scoped workspace fixture\n' >"$fixture/shared/demo.txt"
-    grants=(--pair control --pair-tailnet --pair-image "$fixture/$qr_name"
+    grants=(--pair control --pair-tailnet
         --pair-workspace metrics,terminal,files-read --file-root "$fixture/shared")
+    qr_options=(--pair-image "$fixture/$qr_name")
 else
     grants=(--controller "$fixture/client.cert" --metrics "$fixture/client.cert")
 fi
-TS_DEBUG_ALWAYS_USE_DERP=true target/debug/zdesk-host serve --tailscale-config "$fixture/tailscale.json" \
-    --identity "$fixture/host.key" "${grants[@]}" \
-    --x11-display "$DISPLAY" --width "$fixture_width" --height "$fixture_height" --encoder software \
-    >"$fixture/host.log" 2>&1 &
-fixture_host=$!
-address=
-for _ in {1..180}; do
-    address="$(sed -nE '/ZDesk Tailscale listener ready/s/.*address=([0-9.]+:[0-9]+).*/\1/p' "$fixture/host.log" | head -1)"
-    if [[ -n "$address" ]]; then break; fi
-    kill -0 "$fixture_host"
-    sleep 0.1
-done
+launch_host() {
+    local logfile="$1"
+    shift
+    TS_DEBUG_ALWAYS_USE_DERP=true target/debug/zdesk-host serve --tailscale-config "$fixture/tailscale.json" \
+        --identity "$fixture/host.key" "${grants[@]}" "$@" \
+        --x11-display "$DISPLAY" --width "$fixture_width" --height "$fixture_height" --encoder software \
+        >"$logfile" 2>&1 &
+    fixture_host=$!
+}
+
+wait_host() {
+    local logfile="$1" endpoint
+    for _ in {1..180}; do
+        endpoint="$(sed -nE '/ZDesk Tailscale listener ready/s/.*address=([0-9.]+:[0-9]+).*/\1/p' "$logfile" | head -1)"
+        if [[ -n "$endpoint" ]]; then printf '%s\n' "$endpoint"; return; fi
+        kill -0 "$fixture_host" || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
+launch_host "$fixture/host.log" "${qr_options[@]}"
+address="$(wait_host "$fixture/host.log")"
 : "${address:?No Tailscale listener}"
 certificate="$(cat "$fixture/host.cert")"
 if [[ "$pair_qr" == 1 ]]; then
@@ -153,6 +169,40 @@ if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
     "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
     ! grep -qE 'Session state=(reconnecting|failed)' "$fixture/android.log"
     printf 'Waydroid still rendered over Tailscale after %s seconds\n' "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
+fi
+if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
+    if [[ "$host_outage" == restart ]]; then
+        kill -INT "$fixture_host"
+        wait "$fixture_host"
+        fixture_host=
+    else
+        kill -STOP "$fixture_host"
+        host_suspended=true
+    fi
+    for _ in {1..40}; do
+        "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
+        if grep -q 'Session state=reconnecting' "$fixture/android.log"; then break; fi
+        sleep 1
+    done
+    grep -q 'Session state=reconnecting' "$fixture/android.log"
+    read_ui
+    grep -Fq 'The phone has a network.' "$fixture/view.xml"
+    if [[ "$host_outage" == restart ]]; then
+        mv "$fixture/host.log" "$fixture/host-before-restart.log"
+        launch_host "$fixture/host.log"
+        [[ "$(wait_host "$fixture/host.log")" == "$address" ]]
+    else
+        kill -CONT "$fixture_host"
+        host_suspended=false
+    fi
+    for _ in {1..60}; do
+        "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
+        if grep -Eq 'Session state=connected.*generation=[2-9][0-9]*' "$fixture/android.log"; then break; fi
+        sleep 1
+    done
+    grep -E 'Session state=connected.*generation=[2-9][0-9]*' "$fixture/android.log"
+    ! grep -q 'Session state=failed' "$fixture/android.log"
+    printf 'Waydroid recovered when the host resumed without a new pairing\n'
 fi
 "${adb[@]}" shell input keyevent KEYCODE_HOME
 for _ in {1..50}; do

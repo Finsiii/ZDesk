@@ -2,7 +2,7 @@ pub mod identity;
 pub mod input_queue;
 pub mod lan_link;
 pub mod pairing;
-pub mod protocol;
+pub use zdesk_protocol as protocol;
 pub mod rendezvous;
 pub mod rtc;
 pub mod signaling;

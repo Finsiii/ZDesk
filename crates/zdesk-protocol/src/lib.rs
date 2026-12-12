@@ -5,8 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const REVISION: u16 = 1;
 pub const MAX_SIGNAL_BYTES: usize = 64 * 1024;
 pub const INPUT_CHANNEL: &str = "zdesk-input-v1";
-pub(crate) const MAX_DATA_BYTES: usize = 256;
-pub(crate) const STATS_CHANNEL: &str = "zdesk-stats-v1";
+pub const MAX_DATA_BYTES: usize = 256;
+pub const STATS_CHANNEL: &str = "zdesk-stats-v1";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

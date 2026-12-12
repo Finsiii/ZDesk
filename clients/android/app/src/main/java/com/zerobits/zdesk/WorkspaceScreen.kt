@@ -90,12 +90,14 @@ internal fun WorkspaceScreen(
     details: ConnectionDetails,
     deviceName: String,
     requested: WorkspacePage?,
+    phoneOnline: Boolean,
+    phoneInternet: Boolean?,
     pickerActive: (Boolean) -> Unit,
     doctor: () -> Unit,
     disconnect: () -> Unit,
 ) {
     if (details.state != "connected") {
-        SessionWaiting(deviceName, details.state == "reconnecting", disconnect)
+        SessionWaiting(deviceName, details.state == "reconnecting", phoneOnline, phoneInternet, disconnect)
         return
     }
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -226,6 +228,10 @@ private fun WorkspaceHeader(
             if (!compact) {
                 if (page != null) Text(page.title, style = MaterialTheme.typography.bodySmall)
                 Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (details.workspaceReplyMs >= 500) {
+                Text("Slow response · ${details.workspaceReplyMs} ms", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error)
             }
         }
         Box {

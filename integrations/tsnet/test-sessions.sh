@@ -31,6 +31,28 @@ if [[ "${1:-}" != --inside ]]; then
             ip link set lab-return up
             export TS_DEBUG_ALWAYS_USE_DERP="$1"
             if [[ -d sysroot ]]; then export ZDESK_TEST_SYSROOT="$PWD/sysroot"; fi
+            if [[ "${ZDESK_TEST_ROUTE_RECOVERY:-0}" == 1 ]]; then
+                ZDESK_ROUTE_TEST="$(mktemp -d)"
+                export ZDESK_ROUTE_TEST
+                chmod 777 "$ZDESK_ROUTE_TEST"
+                ip route add default dev lab-peer
+                setpriv --reuid 1 --regid 1 --clear-groups -- integrations/tsnet/test-sessions.sh --inside &
+                child=$!
+                trap '"'"'kill "$child" 2>/dev/null || true; rm -rf -- "$ZDESK_ROUTE_TEST"'"'"' EXIT
+                for _ in {1..400}; do
+                    if [[ -e "$ZDESK_ROUTE_TEST/ready" ]]; then break; fi
+                    kill -0 "$child" 2>/dev/null || break
+                    sleep .1
+                done
+                if [[ -e "$ZDESK_ROUTE_TEST/ready" ]]; then
+                    ip link set lab-peer down
+                    sleep 3
+                    ip link set lab-peer up
+                    ip route replace default dev lab-peer
+                fi
+                wait "$child"
+                exit
+            fi
             exec setpriv --reuid 1 --regid 1 --clear-groups -- integrations/tsnet/test-sessions.sh --inside
         ' zdesk "$relay"
     done
@@ -50,7 +72,11 @@ cleanup() {
 trap cleanup EXIT
 set -E
 trap 'tail -30 "$fixture/host.log" 2>/dev/null || true' ERR
-fixture_start
+if [[ -z "${ZDESK_ROUTE_TEST:-}" ]]; then
+    fixture_start
+else
+    target/debug/zdesk-host identity "$fixture/host.key" >"$fixture/host.cert"
+fi
 target/tsnet/zdesk-tsnet-fixture -config-dir "$fixture" >"$fixture/control.log" 2>&1 &
 coordinator=$!
 for _ in {1..100}; do
@@ -72,9 +98,13 @@ for role in ("host", "client"):
     (folder / role / "tailscale.json").write_text(json.dumps(data))
 PY
 target/debug/zdesk-client identity "$fixture/client.key" >"$fixture/client.cert"
+desktop=()
+if [[ -z "${ZDESK_ROUTE_TEST:-}" ]]; then
+    desktop=(--controller "$fixture/client.cert" --x11-display "$DISPLAY"
+        --width "$fixture_width" --height "$fixture_height" --encoder software)
+fi
 RUST_LOG=zdesk_host=debug target/debug/zdesk-host serve --tailscale-config "$fixture/host/tailscale.json" \
-    --identity "$fixture/host.key" --controller "$fixture/client.cert" --metrics "$fixture/client.cert" \
-    --x11-display "$DISPLAY" --width "$fixture_width" --height "$fixture_height" --encoder software \
+    --identity "$fixture/host.key" --metrics "$fixture/client.cert" "${desktop[@]}" \
     >"$fixture/host.log" 2>&1 &
 fixture_host=$!
 address=
@@ -87,6 +117,24 @@ done
 : "${address:?No Tailscale listener}"
 client=(--address "$address" --identity "$fixture/client.key" --host-cert "$fixture/host.cert"
     --tailscale-config "$fixture/client/tailscale.json")
+check_metrics() {
+    timeout 40 target/debug/zdesk-client workspace "${client[@]}" --request '{"op":"metrics"}' \
+        | python3 -c 'import json,sys; report=json.load(sys.stdin); assert report["ok"] and report["memory_total_kib"] > 0'
+}
+if [[ -n "${ZDESK_ROUTE_TEST:-}" ]]; then
+    check_metrics
+    touch "$ZDESK_ROUTE_TEST/ready"
+    for _ in {1..140}; do
+        if grep -q 'Tailscale listener restored' "$fixture/host.log"; then break; fi
+        kill -0 "$fixture_host"
+        sleep .1
+    done
+    grep -q 'host network route restored' "$fixture/host.log"
+    grep -q 'Tailscale listener restored' "$fixture/host.log"
+    check_metrics
+    printf 'Host route restored the original listener and accepted the existing device grant\n'
+    exit
+fi
 timeout 40 target/debug/zdesk-client test "${client[@]}" --exercise-input --frames 30 \
     --h264 "$fixture/desktop.h264" | tee "$fixture/client.log"
 grep -qx a "$fixture/received"
@@ -108,6 +156,5 @@ else
 fi
 [[ "$(grep -c 'connection rejected' "$fixture/host.log" || true)" -gt "$rejected" ]]
 [[ "$(grep -c 'WebRTC session established' "$fixture/host.log")" == "$opened" ]]
-timeout 40 target/debug/zdesk-client workspace "${client[@]}" --request '{"op":"metrics"}' \
-    | python3 -c 'import json,sys; report=json.load(sys.stdin); assert report["ok"] and report["memory_total_kib"] > 0'
+check_metrics
 printf 'Embedded Tailscale %s delivered video, input and metrics and rejected an untrusted device\n' "$path"

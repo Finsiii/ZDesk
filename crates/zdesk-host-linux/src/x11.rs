@@ -109,7 +109,7 @@ impl From<&MonitorInfo> for Region {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Monitor {
     pub name: String,
     #[serde(flatten)]
@@ -200,35 +200,52 @@ fn subscribe_monitor(connection: &RustConnection, root: Window, monitor: &Monito
     verify_monitor(connection, root, monitor)
 }
 
-fn check_events(connection: &RustConnection, monitor_selected: bool) -> Result<()> {
+fn check_events(
+    connection: &RustConnection,
+    root: Window,
+    monitor: Option<&Monitor>,
+) -> Result<()> {
+    let mut layout_changed = false;
     for _ in 0..MAX_PENDING_EVENTS {
         match connection.poll_for_event()? {
-            None => return Ok(()),
+            None => {
+                if layout_changed && let Some(monitor) = monitor {
+                    verify_monitor(connection, root, monitor)?;
+                }
+                return Ok(());
+            }
             Some(Event::Error(_)) => anyhow::bail!("X11 server rejected a request"),
             Some(
                 Event::ConfigureNotify(_)
                 | Event::RandrNotify(_)
                 | Event::RandrScreenChangeNotify(_),
-            ) if monitor_selected => {
-                anyhow::bail!("X11 monitor layout changed; reconnect to select it again");
-            }
+            ) => layout_changed = true,
             _ => {}
         }
     }
     anyhow::bail!("X11 event backlog exceeded limit")
 }
 
-pub(super) struct MonitorWatch(RustConnection);
+pub(super) struct MonitorWatch {
+    connection: RustConnection,
+    root: Window,
+    monitor: Monitor,
+}
 
 impl MonitorWatch {
     pub(super) fn new(display: &str, monitor: &Monitor) -> Result<Self> {
         let (connection, screen) = connect(display)?;
-        subscribe_monitor(&connection, connection.setup().roots[screen].root, monitor)?;
-        Ok(Self(connection))
+        let root = connection.setup().roots[screen].root;
+        subscribe_monitor(&connection, root, monitor)?;
+        Ok(Self {
+            connection,
+            root,
+            monitor: monitor.clone(),
+        })
     }
 
     pub(super) fn check(&self) -> Result<()> {
-        check_events(&self.0, true)
+        check_events(&self.connection, self.root, Some(&self.monitor))
     }
 }
 
@@ -236,7 +253,7 @@ pub struct Controller {
     connection: RustConnection,
     root: Window,
     region: Region,
-    monitor_selected: bool,
+    monitor: Option<Monitor>,
     format: VideoFormat,
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
@@ -266,7 +283,7 @@ impl Controller {
             connection,
             root,
             region,
-            monitor_selected: monitor.is_some(),
+            monitor: monitor.cloned(),
             format,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
@@ -274,13 +291,13 @@ impl Controller {
     }
 
     pub fn apply(&mut self, input: Input) -> Result<()> {
-        check_events(&self.connection, self.monitor_selected)?;
+        check_events(&self.connection, self.root, self.monitor.as_ref())?;
         match input {
             Input::Move { x, y } => {
                 let (x, y) = self.region.coordinates(x, y, self.format);
                 self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x, y)?;
             }
-            Input::Relative { x, y } if self.monitor_selected => {
+            Input::Relative { x, y } if self.monitor.is_some() => {
                 let pointer = self.connection.query_pointer(self.root)?.reply()?;
                 let (x, y) = self.region.clamp_point(
                     i32::from(pointer.root_x) + i32::from(x),
@@ -303,7 +320,7 @@ impl Controller {
                         return Ok(());
                     }
                     self.buttons.insert(button);
-                } else if !self.buttons.remove(&button) && self.monitor_selected {
+                } else if !self.buttons.remove(&button) && self.monitor.is_some() {
                     return Ok(());
                 }
                 self.fake(
@@ -354,7 +371,7 @@ impl Controller {
     }
 
     fn pointer_in_capture(&self) -> Result<bool> {
-        if !self.monitor_selected {
+        if self.monitor.is_none() {
             return Ok(true);
         }
         let pointer = self.connection.query_pointer(self.root)?.reply()?;
@@ -580,6 +597,11 @@ mod tests {
         let offset =
             (height as usize / 2) * frame.plane_stride()[0] as usize + 3 * (width as usize / 2);
         assert_eq!(&frame.plane_data(0)?[offset..offset + 3], &[255, 255, 255]);
+
+        let other = select_monitor(&display, "ZDesk-Monitor-Left")?;
+        connection.randr_delete_monitor(root, other.atom)?.check()?;
+        watch.check()?;
+        input.apply(Input::Move { x: 32768, y: 32768 })?;
 
         connection
             .randr_delete_monitor(root, monitor.atom)?

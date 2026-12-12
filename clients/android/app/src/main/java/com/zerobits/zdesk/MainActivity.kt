@@ -60,6 +60,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -132,6 +133,10 @@ private fun sessionProblem(message: String, path: ConnectionPath?): SessionProbl
 
 class MainActivity : ComponentActivity() {
     private var handle by mutableLongStateOf(0)
+    private var phoneOnline by mutableStateOf(true)
+    private var phoneInternet by mutableStateOf<Boolean?>(null)
+    private val deviceHealth = mutableStateMapOf<Pair<String, String>, DeviceHealth>()
+    private var suspendedSession: ConnectionAttempt? = null
     private var workspaceMode by mutableStateOf(false)
     private var desktopFullscreen by mutableStateOf(false)
     private var workspacePickerActive = false
@@ -331,6 +336,7 @@ class MainActivity : ComponentActivity() {
                                 }
                                 details = next
                                 if (next.state == "connected") {
+                                    if (previous != "connected") recordDeviceHealth(DeviceHealth.Reached)
                                     pendingDevice?.let { devices = deviceStore.remember(it) }
                                     pendingDevice = null
                                 }
@@ -362,6 +368,7 @@ class MainActivity : ComponentActivity() {
                                 previous = next.state
                                 previousAttempt = next.reconnectAttempt
                                 if (next.state == "failed" || next.state == "closed") {
+                                    if (next.state == "failed" && phoneOnline) recordDeviceHealth(DeviceHealth.Failed)
                                     val recovery = if (next.message.contains("certificate", ignoreCase = true)) {
                                         "Verify the imported certificate and confirm that the device is authorized on the host."
                                     } else ""
@@ -379,6 +386,7 @@ class MainActivity : ComponentActivity() {
                             if (workspaceMode) {
                                 WorkspaceScreen(
                                     session, details, deviceName, attempt?.page,
+                                    phoneOnline, phoneInternet,
                                     { workspacePickerActive = it },
                                     doctor = { diagnosticReport = details.report(codec, rendered, videoExpected = false) },
                                 ) { disconnect() }
@@ -389,11 +397,15 @@ class MainActivity : ComponentActivity() {
                         ConnectionFailure()
                     } else {
                         DevicesScreen(
-                            devices, deviceStore.previousForm(), attemptedDevice, notice,
+                            devices, { deviceHealth[it.address to it.certificate] ?: DeviceHealth.Unchecked },
+                            deviceStore.previousForm(), attemptedDevice, notice,
                             lastReport.takeIf { it.isNotEmpty() }?.let { report -> { diagnosticReport = report } },
                             connect = ::openDevice,
                             share = ::shareIdentity,
-                            forget = { devices = deviceStore.forget(it) },
+                            forget = {
+                                deviceHealth.remove(it.address to it.certificate)
+                                devices = deviceStore.forget(it)
+                            },
                             appearance = appearance,
                             setAppearance = { selected ->
                                 appearance = selected
@@ -512,8 +524,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val resume = suspendedSession ?: return
+        suspendedSession = null
+        connect(resume.address, resume.certificate, resume.workspace, resume.path, resume.page)
+    }
+
     override fun onStop() {
-        if (!workspaceMode || !workspacePickerActive) disconnect()
+        if (handle != 0L && (!workspaceMode || !workspacePickerActive)) {
+            suspendedSession = attempt
+            disconnect()
+        }
         super.onStop()
     }
 
@@ -573,9 +595,12 @@ class MainActivity : ComponentActivity() {
     private fun canPair() = handle == 0L && !pairingInProgress && !tailscaleImporting
 
     private fun monitorTailscaleNetwork() {
-        if (tailscaleIncluded && tailscaleNetworkMonitor == null) {
+        if (tailscaleNetworkMonitor == null) {
             getSystemService(ConnectivityManager::class.java)?.let { connectivity ->
-                tailscaleNetworkMonitor = TailscaleNetworkMonitor(connectivity)
+                tailscaleNetworkMonitor = TailscaleNetworkMonitor(connectivity, tailscaleIncluded) { online, validated ->
+                    phoneOnline = online
+                    phoneInternet = validated
+                }
             }
         }
     }
@@ -637,9 +662,7 @@ class MainActivity : ComponentActivity() {
             codec = ""
             playback = VideoPlayback()
             workspaceMode = workspace
-            if (path == ConnectionPath.Tailscale || path == null && isTailnetEndpoint(address)) {
-                monitorTailscaleNetwork()
-            }
+            monitorTailscaleNetwork()
             handle = NativeCore.openSelected(identityPath, address.trim(), certificate.trim(), path?.id ?: 0, workspace)
         } catch (error: IllegalArgumentException) {
             pendingDevice = null
@@ -669,6 +692,10 @@ class MainActivity : ComponentActivity() {
         details = ConnectionDetails()
         notice = if (recovery.isBlank()) message else "$message\n$recovery"
         showFailure = message.isNotBlank()
+    }
+
+    private fun recordDeviceHealth(health: DeviceHealth) {
+        attempt?.let { deviceHealth[it.address.trim() to it.certificate.trim()] = health }
     }
 
     private fun send(kind: Int, a: Int = 0, b: Int = 0) {
@@ -704,7 +731,7 @@ class MainActivity : ComponentActivity() {
         }
         val description = details
         if (description.state != "connected") {
-            SessionWaiting(deviceName, description.state == "reconnecting") { disconnect() }
+            SessionWaiting(deviceName, description.state == "reconnecting", phoneOnline, phoneInternet) { disconnect() }
             return
         }
         val path = when (description.connectionType) {
@@ -808,10 +835,13 @@ class MainActivity : ComponentActivity() {
         }
         val dimensions = "${description.width} × ${description.height}"
         val videoStatus = buildList {
+            if (description.slowNetwork) add("Slow connection")
             add(description.rttLabel)
             playback.fps?.let { add("$it fps") }
             playback.decodeMs?.let { add("Decode $it ms") }
         }.joinToString(" · ")
+        val statusColor = if (description.slowNetwork) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             if (!desktopFullscreen) {
                 Row(
@@ -831,7 +861,7 @@ class MainActivity : ComponentActivity() {
                         )
                         if (landscape) {
                             Text(videoStatus, style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                color = statusColor, maxLines = 1)
                         }
                     }
                     if (description.control) {
@@ -908,7 +938,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(videoStatus, Modifier.padding(start = 12.dp),
-                                style = MaterialTheme.typography.labelSmall)
+                                style = MaterialTheme.typography.labelSmall, color = statusColor)
                             if (description.control) {
                                 SessionIconButton(SessionGlyph.Keyboard, keyboardLabel) { keyboard = !keyboard }
                             }
@@ -922,7 +952,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     "$dimensions · $videoStatus" + if (rendered > 0) " · $rendered rendered" else "",
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall, color = statusColor,
                     textAlign = TextAlign.Center,
                 )
             }

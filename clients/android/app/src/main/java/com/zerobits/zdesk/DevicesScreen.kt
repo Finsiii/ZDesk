@@ -117,6 +117,7 @@ private val navigationItems = primaryPages.map { it.label to it.glyph }
 @Composable
 internal fun DevicesScreen(
     devices: List<HostDevice>,
+    health: (HostDevice) -> DeviceHealth,
     draft: HostDevice,
     retry: HostDevice?,
     notice: String,
@@ -286,12 +287,12 @@ internal fun DevicesScreen(
                                             TextButton(onClick = { pair(draft) }) { Text("Other ways to connect") }
                                         }
                                     }
-                                } else DeviceList(devices, highlightFirst = true, open = ::show)
+                                } else DeviceList(devices, highlightFirst = true, health = health, open = ::show)
                             }
                             DevicesPage.Activity -> {
                                 Text("Recent connections", style = MaterialTheme.typography.titleLarge)
                                 if (devices.isEmpty()) Text("Devices appear here after their first successful connection.")
-                                else DeviceList(devices, highlightFirst = false, open = ::show)
+                                else DeviceList(devices, highlightFirst = false, health = health, open = ::show)
                             }
                             DevicesPage.Settings -> {
                                 DeviceSectionLabel("Connection")
@@ -357,7 +358,7 @@ internal fun DevicesScreen(
                                 }
                                 DeviceSectionLabel("Devices")
                                 if (result.isEmpty()) Text("No devices found.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                else DeviceList(result, highlightFirst = false, open = ::show)
+                                else DeviceList(result, highlightFirst = false, health = health, open = ::show)
                             }
                             DevicesPage.Detail -> selected?.let { device ->
                                 Column(
@@ -380,6 +381,7 @@ internal fun DevicesScreen(
                                         style = if (narrow) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineLarge,
                                     )
                                     Text(device.address, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                                    DeviceHealthLabel(health(device))
                                 }
                                 ConnectionActions(device, form = false, tailscale = tailscale,
                                     importTailscale = importTailscale, signInTailscale = signInTailscale) {

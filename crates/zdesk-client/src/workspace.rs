@@ -1,6 +1,9 @@
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -15,11 +18,9 @@ use zdesk_core::rtc::{
 };
 
 use crate::{
-    connection::{Provider, Route, Selection, config_path, is_transient},
-    session::{
-        self, Handle, INITIAL_ROUTE_RETRIES, MAX_RECONNECT_ATTEMPTS, RECONNECT_ATTEMPT_TIMEOUT,
-        wait_to_reconnect,
-    },
+    connection::{Provider, Route, Selection, config_path},
+    recovery::Recovery,
+    session::{self, Handle},
 };
 
 #[derive(Serialize)]
@@ -53,6 +54,7 @@ pub(crate) struct Session {
     state: Mutex<State>,
     provider: Provider,
     exchange: Mutex<Exchange>,
+    reply_ms: AtomicU64,
     requests: mpsc::Sender<String>,
     pub(crate) stop: watch::Sender<bool>,
 }
@@ -73,6 +75,7 @@ pub(crate) fn open(
         state: Mutex::new(State::Connecting),
         provider,
         exchange: Mutex::new(Exchange::Idle),
+        reply_ms: AtomicU64::new(0),
         requests,
         stop,
     });
@@ -80,10 +83,13 @@ pub(crate) fn open(
     runtime.spawn(async move {
         let mut route = None;
         let mut generation = 0u32;
-        let mut attempts = 0;
+        let mut recovery = Recovery::new();
         loop {
-            if attempts != 0 {
-                session.update(State::Reconnecting { attempt: attempts });
+            if generation != 0 || recovery.attempt != 0 || !recovery.is_online() {
+                session.update(State::Reconnecting { attempt: recovery.attempt });
+            }
+            if !recovery.wait_online(&mut stopped).await {
+                break;
             }
             let started = Instant::now();
             let connect = async {
@@ -95,37 +101,23 @@ pub(crate) fn open(
             };
             let connected = tokio::select! {
                 _ = stopped.changed() => break,
-                result = async {
-                    if attempts == 0 { return connect.await; }
-                    timeout(RECONNECT_ATTEMPT_TIMEOUT, connect)
-                        .await.context("Workspace reconnect attempt timed out")?
-                } => result,
+                result = recovery.connect(connect) => result,
             };
             let mut peer = match connected {
                 Ok(peer) => peer,
-                Err(error) if attempts >= MAX_RECONNECT_ATTEMPTS
-                    || (generation == 0 && (attempts >= INITIAL_ROUTE_RETRIES || !is_transient(&error))) => {
+                Err(error) if !recovery.should_retry(provider, generation, &error) => {
                     session.update(State::Failed { message: format!("{error:#}") });
                     return;
                 }
                 Err(_) => {
-                    if provider == Provider::Tailscale && attempts > 0 {
-                        let stale = route.take();
-                        tokio::select! {
-                            _ = stopped.changed() => break,
-                            _ = timeout(Duration::from_secs(6),
-                                tokio::task::spawn_blocking(move || drop(stale))) => {}
-                        }
-                    }
-                    if !wait_to_reconnect(&mut stopped, attempts).await {
+                    if !recovery.retry_route(provider, &mut route, &mut stopped).await {
                         break;
                     }
-                    attempts += 1;
                     continue;
                 }
             };
             let Some(active) = route.as_ref() else { break };
-            attempts = 0;
+            recovery.attempt = 0;
             generation = generation.wrapping_add(1).max(1);
             session.update(State::Connected {
                 access: peer.access,
@@ -134,7 +126,10 @@ pub(crate) fn open(
                 generation,
                 tailscale_path: None,
             });
+            session.reply_ms.store(0, Ordering::Relaxed);
             let result = tokio::select! {
+                biased;
+                _ = recovery.lost_connection() => Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into()),
                 result = session.run(&mut peer, &mut queued, &mut stopped) => result,
                 result = session.observe_tailscale_path(active), if provider == Provider::Tailscale => result,
             };
@@ -148,10 +143,9 @@ pub(crate) fn open(
             if let Err(error) = peer.close().await {
                 tracing::debug!(%error, "workspace network cleanup");
             }
-            if result.is_ok() || !wait_to_reconnect(&mut stopped, attempts).await {
+            if result.is_ok() || !recovery.next_attempt(&mut stopped).await {
                 break;
             }
-            attempts += 1;
         }
         session.update(State::Closed);
     });
@@ -192,6 +186,10 @@ impl Session {
                 }
                 request = requests.recv() => request.context("workspace request queue closed")?,
             };
+            let measure = serde_json::from_str::<serde_json::Value>(&request).is_ok_and(|record| {
+                matches!(record["op"].as_str(), Some("metrics" | "terminal_poll"))
+            });
+            let started = Instant::now();
             let reply = tokio::select! {
                 biased;
                 _ = stopped.changed() => return Ok(()),
@@ -202,6 +200,12 @@ impl Session {
                 } => reply?,
             };
             let reply = verified_reply(&reply)?;
+            if measure {
+                self.reply_ms.store(
+                    (started.elapsed().as_millis() as u64).max(1),
+                    Ordering::Relaxed,
+                );
+            }
             let mut exchange = self
                 .exchange
                 .lock()
@@ -220,6 +224,7 @@ impl Session {
         let state = self.state.lock().ok()?;
         let mut details = serde_json::to_value(&*state).ok()?;
         details["provider"] = serde_json::to_value(self.provider).ok()?;
+        details["workspace_reply_ms"] = self.reply_ms.load(Ordering::Relaxed).into();
         Some(details.to_string())
     }
 

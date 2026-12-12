@@ -1,4 +1,5 @@
 mod connection;
+mod recovery;
 mod session;
 mod workspace;
 

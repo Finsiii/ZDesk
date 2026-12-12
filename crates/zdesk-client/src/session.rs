@@ -19,19 +19,16 @@ use zdesk_core::{
     identity::{Identity, decode_certificate},
     input_queue::InputQueue,
     protocol::{Button, HostStats, Input, VideoFormat},
-    rendezvous::retry_delay,
     rtc::{AudioPacket, ClientProfile, ClientSession, ConnectionType, Frame},
 };
 
 use crate::{
-    connection::{Provider, Route, Selection, config_path, is_transient},
+    connection::{Provider, Route, Selection, config_path},
+    recovery::Recovery,
     workspace,
 };
 
 const MAX_SESSIONS: usize = 4;
-pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 7;
-pub(crate) const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
-pub(crate) const INITIAL_ROUTE_RETRIES: u32 = 2;
 const MAX_DECODER_WAIT: Duration = Duration::from_millis(40);
 const LENGTH_MASK: u64 = (1 << 22) - 1;
 const KEYFRAME_FLAG: u64 = 1 << 22;
@@ -198,10 +195,13 @@ pub(crate) fn open(
     runtime.spawn(async move {
         let mut route: Option<Route> = None;
         let mut generation = 0u32;
-        let mut attempts = 0u32;
+        let mut recovery = Recovery::new();
         loop {
-            if generation != 0 || attempts != 0 {
-                session.update(State::Reconnecting { attempt: attempts });
+            if generation != 0 || recovery.attempt != 0 || !recovery.is_online() {
+                session.update(State::Reconnecting { attempt: recovery.attempt });
+            }
+            if !recovery.wait_online(&mut stopped).await {
+                break;
             }
             let started = Instant::now();
             let connect = async {
@@ -213,41 +213,23 @@ pub(crate) fn open(
             };
             let connected = tokio::select! {
                 _ = stopped.changed() => break,
-                result = async {
-                    if attempts == 0 { return connect.await; }
-                    tokio::time::timeout(RECONNECT_ATTEMPT_TIMEOUT, connect).await
-                        .context("Desktop reconnect attempt timed out")?
-                } => result,
+                result = recovery.connect(connect) => result,
             };
             let mut peer = match connected {
                 Ok(peer) => peer,
-                Err(error)
-                    if attempts >= MAX_RECONNECT_ATTEMPTS
-                        || (generation == 0
-                            && (attempts >= INITIAL_ROUTE_RETRIES || !is_transient(&error))) =>
-                {
+                Err(error) if !recovery.should_retry(provider, generation, &error) => {
                     session.fail(error);
                     return;
                 }
                 Err(_) => {
-                    if provider == Provider::Tailscale && attempts > 0 {
-                        // Restart an idle overlay node after the existing route has failed to reconnect.
-                        let stale = route.take();
-                        tokio::select! {
-                            _ = stopped.changed() => break,
-                            _ = tokio::time::timeout(Duration::from_secs(6),
-                                tokio::task::spawn_blocking(move || drop(stale))) => {}
-                        }
-                    }
-                    if !wait_to_reconnect(&mut stopped, attempts).await {
+                    if !recovery.retry_route(provider, &mut route, &mut stopped).await {
                         break;
                     }
-                    attempts += 1;
                     continue;
                 }
             };
             let Some(active) = route.as_ref() else { break };
-            attempts = 0;
+            recovery.attempt = 0;
             generation = generation.wrapping_add(1).max(1);
             session.audio_stalled.store(false, Ordering::Relaxed);
             session.update(State::Connected {
@@ -259,9 +241,11 @@ pub(crate) fn open(
                 audio: peer.audio,
                 host_stats: peer.subscribe_stats(),
             });
-            let result = session
-                .run_media(&mut peer, &output, &audio_output, &mut stopped, active)
-                .await;
+            let result = tokio::select! {
+                biased;
+                _ = recovery.lost_connection() => Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into()),
+                result = session.run_media(&mut peer, &output, &audio_output, &mut stopped, active) => result,
+            };
             if result.is_err() {
                 session.update(State::Reconnecting { attempt: 0 });
                 session.input.clear();
@@ -282,23 +266,13 @@ pub(crate) fn open(
             if let Err(error) = peer.close().await {
                 tracing::debug!(%error, "client network cleanup");
             }
-            match result {
-                Ok(()) => break,
-                Err(_) if !wait_to_reconnect(&mut stopped, attempts).await => break,
-                Err(_) => attempts += 1,
+            if result.is_ok() || !recovery.next_attempt(&mut stopped).await {
+                break;
             }
         }
         session.update(State::Closed);
     });
     Ok(handle)
-}
-
-pub(crate) async fn wait_to_reconnect(stopped: &mut watch::Receiver<bool>, attempt: u32) -> bool {
-    tokio::select! {
-        biased;
-        _ = stopped.changed() => false,
-        _ = tokio::time::sleep(retry_delay(attempt)) => true,
-    }
 }
 
 impl Session {

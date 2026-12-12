@@ -7,6 +7,7 @@ use std::{
 pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<tokio::time::error::Elapsed>()
+            || cause.is::<zdesk_core::rtc::MediaPathUnavailable>()
             || cause.downcast_ref::<io::Error>().is_some_and(|io| {
                 matches!(
                     io.kind(),

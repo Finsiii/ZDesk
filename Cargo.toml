@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/zdesk-core", "crates/zdesk-host-linux", "crates/zdesk-client", "servers/signaling"]
+members = [
+    "crates/zdesk-core",
+    "crates/zdesk-protocol",
+    "crates/zdesk-host-linux",
+    "crates/zdesk-client",
+    "servers/signaling",
+]
 resolver = "3"
 
 [workspace.package]
@@ -22,6 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webrtc = "0.17.1"
 zdesk-core = { path = "crates/zdesk-core" }
+zdesk-protocol = { path = "crates/zdesk-protocol" }
 
 [profile.dev]
 debug = 0

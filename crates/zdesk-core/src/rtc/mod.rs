@@ -9,7 +9,7 @@ mod workspace;
 
 use std::{net::IpAddr, ops::Deref, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::{sync::watch, time::timeout};
 use webrtc::{
@@ -43,6 +43,17 @@ pub use video::Frame;
 pub use workspace::{MAX_WORKSPACE_RECORD_BYTES, WorkspaceAccess, WorkspaceSession};
 
 const RTC_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug)]
+pub struct MediaPathUnavailable;
+
+impl std::fmt::Display for MediaPathUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not establish the authenticated media path")
+    }
+}
+
+impl std::error::Error for MediaPathUnavailable {}
 const VIDEO_CLOCK_RATE: u32 = 90_000;
 const OPUS_CLOCK_RATE: u32 = 48_000;
 const MAX_OPUS_BYTES: usize = 1275;
@@ -255,7 +266,7 @@ impl Peer {
         .await
         .context("WebRTC connection timed out")??;
         if *self.state.borrow() != RTCPeerConnectionState::Connected {
-            bail!("WebRTC peer could not authenticate or connect");
+            return Err(MediaPathUnavailable.into());
         }
         Ok(())
     }

@@ -3950,6 +3950,7 @@ dependencies = [
  "tracing",
  "webrtc",
  "webrtc-util",
+ "zdesk-protocol",
 ]
 
 [[package]]
@@ -3981,6 +3982,16 @@ dependencies = [
  "webrtc",
  "x11rb",
  "zdesk-core",
+]
+
+[[package]]
+name = "zdesk-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

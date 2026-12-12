@@ -22,6 +22,15 @@ fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> jni::errors::Result
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_setNetworkAvailable(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    available: jboolean,
+) {
+    crate::recovery::set_online(available != 0);
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_com_zerobits_zdesk_NativeCore_updateTailscaleNetwork(
     mut env: JNIEnv<'_>,
     _: JClass<'_>,
