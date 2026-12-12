@@ -62,9 +62,9 @@ internal fun MetricsPage(sample: JSONObject?, processes: JSONObject?, readProces
                     }
                 }
             }
+            item("processes") { ProcessesSection(processes, readProcesses) }
             item("storage") { StorageSection(sample.optJSONObject("storage")) }
             item("network") { NetworkSection(sample) }
-            item("processes") { ProcessesSection(processes, readProcesses) }
             item("sensors") { SensorsSection(sample) }
             item("system") { SystemSection(sample) }
         }
@@ -73,11 +73,20 @@ internal fun MetricsPage(sample: JSONObject?, processes: JSONObject?, readProces
 
 @Composable
 private fun ProcessesSection(sample: JSONObject?, refresh: () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
     MetricsSection("Processes by memory") {
-        TextButton(onClick = refresh) { Text(if (sample == null) "Read processes" else "Refresh processes") }
-        if (sample?.optBoolean("ok") == false) {
+        Row {
+            TextButton(onClick = {
+                expanded = true
+                refresh()
+            }) {
+                Text(if (expanded && sample != null) "Refresh processes" else "Read processes")
+            }
+            if (expanded) TextButton(onClick = { expanded = false }) { Text("Hide processes") }
+        }
+        if (expanded && sample?.optBoolean("ok") == false) {
             Text("The host could not provide a process list.", style = MaterialTheme.typography.bodyMedium)
-        } else if (sample != null) {
+        } else if (expanded && sample != null) {
             val rows = sample.objects("processes")
             if (rows.isEmpty()) Text("No processes available for the host account.")
             for (row in rows) {

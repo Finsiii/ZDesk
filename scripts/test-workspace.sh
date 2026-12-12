@@ -410,6 +410,7 @@ PY
         "${adb[@]}" shell input swipe "$x" "$start" "$x" "$end" 360
         dump_ui
     done
+    grep -Fq 'text="Read processes"' "$fixture/view.xml"
     tap_label 'Read processes'
     wait_for_view 'Refresh processes'
     ! grep -Fq 'The host could not provide a process list' "$fixture/view.xml"
