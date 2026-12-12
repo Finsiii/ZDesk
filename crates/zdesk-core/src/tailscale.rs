@@ -463,6 +463,24 @@ impl Node {
         })
     }
 
+    pub fn outage_epoch(&self) -> u64 {
+        // The bridge reads an atomic counter from the live node handle.
+        self.api
+            .outage_epoch
+            .map_or(0, |epoch| unsafe { epoch(self.handle) })
+    }
+
+    pub async fn refresh_route(self: &Arc<Self>) {
+        if let Some(refresh) = self.api.refresh_route {
+            let node = Arc::clone(self);
+            let _ = spawn_blocking(move || {
+                // Keep the node alive for the bridge call.
+                unsafe { refresh(node.handle) }
+            })
+            .await;
+        }
+    }
+
     pub async fn connect(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
         self.connect_with_attempts(remote, 2).await
     }
@@ -529,7 +547,15 @@ impl Node {
         self: &Arc<Self>,
         remote: SocketAddr,
     ) -> Result<(UnixStream, crate::rtc::OverlayTransport)> {
-        let stream = self.connect(remote).await?;
+        self.open_session_with_attempts(remote, 2).await
+    }
+
+    pub async fn open_session_with_attempts(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        attempts: usize,
+    ) -> Result<(UnixStream, crate::rtc::OverlayTransport)> {
+        let stream = self.connect_with_attempts(remote, attempts).await?;
         let node = Arc::clone(self);
         let peer = remote.ip();
         let datagrams = spawn_blocking(move || node.datagrams(peer)).await??;

@@ -188,7 +188,11 @@ if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
     ! grep -qE 'Session state=(reconnecting|failed)' "$fixture/android.log"
     printf 'Waydroid still rendered over Tailscale after %s seconds\n' "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"
 fi
-if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
+check_host_outage() {
+    local generation="$1" previous_retries outage_started detected host_resuming
+    "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
+    previous_retries="$(grep -c 'Session state=reconnecting' "$fixture/android.log" || true)"
+    outage_started=$SECONDS
     if [[ "$host_outage" == restart ]]; then
         kill -INT "$fixture_host"
         wait "$fixture_host"
@@ -199,12 +203,16 @@ if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
     fi
     for _ in {1..40}; do
         "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
-        if grep -q 'Session state=reconnecting' "$fixture/android.log"; then break; fi
+        if (( $(grep -c 'Session state=reconnecting' "$fixture/android.log" || true) > previous_retries )); then break; fi
         sleep 1
     done
-    grep -q 'Session state=reconnecting' "$fixture/android.log"
+    (( $(grep -c 'Session state=reconnecting' "$fixture/android.log" || true) > previous_retries ))
+    detected=$((SECONDS - outage_started))
+    printf '%s reported reconnect after about %s seconds\n' "$device_label" "$detected"
     read_ui
-    grep -Fq 'The phone has a network.' "$fixture/view.xml"
+    grep -Eq 'Laptop unreachable|Check the laptop or its network|Android hasn’t verified its internet access' "$fixture/view.xml"
+    if [[ -n "${ZDESK_TEST_OUTAGE_HOLD_SECONDS:-}" ]]; then sleep "$ZDESK_TEST_OUTAGE_HOLD_SECONDS"; fi
+    host_resuming=$SECONDS
     if [[ "$host_outage" == restart ]]; then
         mv "$fixture/host.log" "$fixture/host-before-restart.log"
         launch_host "$fixture/host.log"
@@ -215,12 +223,25 @@ if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
     fi
     for _ in {1..60}; do
         "${adb[@]}" logcat -d --pid="$pid" -s ZDesk:I >"$fixture/android.log"
-        if grep -Eq 'Session state=connected.*generation=[2-9][0-9]*' "$fixture/android.log"; then break; fi
+        if grep -Eq "Session state=connected.*generation=$generation " "$fixture/android.log" &&
+            (( $(grep -c 'Surface rendering' "$fixture/android.log") >= generation )); then break; fi
         sleep 1
     done
-    grep -E 'Session state=connected.*generation=[2-9][0-9]*' "$fixture/android.log"
+    grep -E "Session state=connected.*generation=$generation " "$fixture/android.log"
+    (( $(grep -c 'Surface rendering' "$fixture/android.log") >= generation ))
     ! grep -q 'Session state=failed' "$fixture/android.log"
-    printf '%s recovered when the host resumed without a new pairing\n' "$device_label"
+    : >"$fixture/received"
+    "${adb[@]}" shell input keyevent KEYCODE_R KEYCODE_ENTER
+    for _ in {1..30}; do
+        if grep -qx r "$fixture/received"; then break; fi
+        sleep .2
+    done
+    grep -qx r "$fixture/received"
+    printf '%s rendered after about %s seconds from host recovery without a new pairing\n' "$device_label" "$((SECONDS - host_resuming))"
+}
+if [[ "$host_outage" == 1 || "$host_outage" == restart ]]; then
+    check_host_outage 2
+    if [[ "$host_outage" == 1 ]]; then check_host_outage 3; fi
 fi
 "${adb[@]}" shell input keyevent KEYCODE_HOME
 for _ in {1..50}; do

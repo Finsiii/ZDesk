@@ -26,7 +26,7 @@ import (
 
 const (
 	startTimeout      = 15 * time.Second
-	dialTimeout       = 8 * time.Second
+	dialTimeout       = 6 * time.Second
 	statusTimeout     = time.Second
 	defaultControlURL = "https://controlplane.tailscale.com"
 )
@@ -46,6 +46,7 @@ type node struct {
 	lock   *os.File
 
 	listenerEpoch atomic.Uint64
+	outageEpoch   atomic.Uint64
 }
 
 type listener struct {

@@ -16,6 +16,10 @@ class DashboardController final : public QObject {
     Q_PROPERTY(QString scope READ scope NOTIFY changed)
     Q_PROPERTY(QString address READ address NOTIFY changed)
     Q_PROPERTY(QString fileRoot READ fileRoot NOTIFY changed)
+    Q_PROPERTY(QString input READ input NOTIFY changed)
+    Q_PROPERTY(QString monitor READ monitor NOTIFY changed)
+    Q_PROPERTY(bool monitorApprovalBusy READ monitorApprovalBusy NOTIFY changed)
+    Q_PROPERTY(bool startAtLogin READ startAtLogin NOTIFY changed)
     Q_PROPERTY(int paired READ paired NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(bool inUse READ inUse NOTIFY changed)
@@ -41,6 +45,10 @@ public:
     QString scope() const { return m_scope; }
     QString address() const { return m_address; }
     QString fileRoot() const { return m_fileRoot; }
+    QString input() const { return m_input; }
+    QString monitor() const { return m_monitor; }
+    bool monitorApprovalBusy() const { return m_monitorApproval.state() != QProcess::NotRunning; }
+    bool startAtLogin() const;
     int paired() const { return m_paired; }
     QVariantList devices() const { return m_devices; }
     bool inUse() const { return m_inUse; }
@@ -61,6 +69,8 @@ public:
     Q_INVOKABLE void setTransport(const QString &transport);
     Q_INVOKABLE void setScope(const QString &scope);
     Q_INVOKABLE void setVisible(bool visible);
+    Q_INVOKABLE void setStartAtLogin(bool enabled);
+    Q_INVOKABLE void approveMonitor();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
@@ -99,6 +109,7 @@ private:
     bool saveServiceSettings(const QString &account);
     void selectAccount(const QString &account);
     QString binary(const QString &name) const;
+    QString autostartFile() const;
 
     QString m_config;
     QString m_socketPath;
@@ -111,6 +122,8 @@ private:
     QString m_scope;
     QString m_address;
     QString m_fileRoot;
+    QString m_input;
+    QString m_monitor;
     QString m_handoffDevice;
     QString m_qr;
     QString m_message;
@@ -123,6 +136,7 @@ private:
     QString m_candidateName;
     QLocalSocket m_socket;
     QProcess m_service;
+    QProcess m_monitorApproval;
     QProcess m_login;
     QProcess m_removal;
     QTimer m_poll;

@@ -44,6 +44,8 @@ DashboardController::DashboardController(QObject *parent)
     m_socket.setReadBufferSize(responseLimit + 1);
     m_service.setStandardOutputFile(QProcess::nullDevice());
     m_service.setStandardErrorFile(QProcess::nullDevice());
+    m_monitorApproval.setStandardOutputFile(QProcess::nullDevice());
+    m_monitorApproval.setStandardErrorFile(QProcess::nullDevice());
     m_login.setStandardErrorFile(QProcess::nullDevice());
     m_removal.setStandardOutputFile(QProcess::nullDevice());
 
@@ -57,6 +59,18 @@ DashboardController::DashboardController(QObject *parent)
     connect(&m_service, &QProcess::finished, this, [this](int code) { serviceFinished(code); });
     connect(&m_service, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) serviceFinished(1);
+    });
+    connect(&m_monitorApproval, &QProcess::stateChanged, this, &DashboardController::changed);
+    connect(&m_monitorApproval, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (code == 0 && status == QProcess::NormalExit) {
+            setMessage(tr("Monitor permission saved."));
+            refresh();
+        } else {
+            setMessage(tr("Monitor permission was not saved. Select a whole monitor and enable Allow a restore token."), true);
+        }
+    });
+    connect(&m_monitorApproval, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) setMessage(tr("Could not open monitor approval."), true);
     });
     connect(&m_removal, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         finishRemoval(code == 0 && status == QProcess::NormalExit);
@@ -136,6 +150,46 @@ QString DashboardController::binary(const QString &name) const {
     return QCoreApplication::applicationDirPath() + '/' + name;
 }
 
+QString DashboardController::autostartFile() const {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+        + "/autostart/com.zerobits.zdesk.host.desktop";
+}
+
+bool DashboardController::startAtLogin() const {
+    return QFileInfo::exists(autostartFile());
+}
+
+void DashboardController::approveMonitor() {
+    if (m_state != "online" || m_monitor != "approval_required" || m_inUse || monitorApprovalBusy()) return;
+    m_monitorApproval.start(binary("zdesk-host"), {"authorize-monitor", "--token-file", m_config + "/monitor-permission"});
+}
+
+void DashboardController::setStartAtLogin(bool enabled) {
+    if (enabled == startAtLogin()) return;
+    const auto path = autostartFile();
+    bool saved = false;
+    if (enabled) {
+        if (m_state == "offline" && !saveServiceSettings(m_account)) return;
+        auto executable = binary("zdesk-dashboard-host");
+        executable.replace("\\", "\\\\").replace("\"", "\\\"")
+            .replace("`", "\\`").replace("$", "\\$").replace("%", "%%");
+        const auto entry = QString("[Desktop Entry]\nType=Application\nName=ZDesk host\nExec=\"%1\" --login\nNoDisplay=true\n")
+            .arg(executable).toUtf8();
+        QSaveFile file(path);
+        saved = QDir().mkpath(QFileInfo(path).absolutePath()) && file.open(QIODevice::WriteOnly)
+            && file.write(entry) == entry.size() && file.commit();
+    } else {
+        saved = QFile::remove(path);
+    }
+    if (!saved) {
+        setMessage(tr("Could not update Start at login."), true);
+        return;
+    }
+    if (m_visible && enabled) m_poll.start();
+    else if (m_state == "offline") m_poll.stop();
+    emit changed();
+}
+
 QString DashboardController::auth() const {
     if (m_state == "online" && m_liveTransport == "tailnet") return tr("Connected to tailnet");
     if (loginBusy() && !m_candidate) return browserReady() ? tr("Waiting for browser approval") : tr("Checking Tailscale");
@@ -163,7 +217,7 @@ void DashboardController::setVisible(bool visible) {
         m_poll.stop();
         return;
     }
-    if (m_state == "online" || m_state == "starting") m_poll.start();
+    if (m_state == "online" || m_state == "starting" || startAtLogin()) m_poll.start();
     refresh();
 }
 
@@ -308,6 +362,8 @@ void DashboardController::readResponse() {
     if (m_liveTransport == "tailnet" && m_liveAccount.isEmpty()) m_liveAccount = legacyRunningAccount();
     m_address = reply.value("address").toString();
     m_fileRoot = reply.value("file_root").toString();
+    m_input = reply.value("input").toString();
+    m_monitor = reply.value("monitor").toString();
     m_paired = reply.value("paired").toInt();
     m_devices = reply.value("devices").toArray().toVariantList();
     m_inUse = reply.value("in_use").toBool();
@@ -337,13 +393,15 @@ void DashboardController::unavailable() {
     m_liveAccount.clear();
     m_address.clear();
     m_fileRoot.clear();
+    m_input.clear();
+    m_monitor.clear();
     m_inUse = false;
     m_handoffDevice.clear();
     m_paired = 0;
     m_devices.clear();
     m_qr.clear();
     m_remaining = 0;
-    m_poll.stop();
+    if (!m_visible || !startAtLogin()) m_poll.stop();
     if (startupFailed) setMessage(tr("The host did not become ready. Check Tailscale sign-in and the user service log."), true);
     else if (hostLost) setMessage(tr("The background host is no longer reachable."), true);
     else emit changed();

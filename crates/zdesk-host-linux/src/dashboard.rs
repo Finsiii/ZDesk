@@ -20,8 +20,11 @@ use tokio::{
 use zdesk_core::{pairing::PairingHost, rtc::WorkspaceAccess};
 
 use crate::{
+    Backend,
     handoff::Handoff,
+    monitor_permission,
     pairing::{Access, Invite, encode_png},
+    portal,
 };
 
 const MAX_REQUEST: u64 = 1024;
@@ -55,6 +58,8 @@ pub(super) struct Control {
     pairing: Arc<PairingHost>,
     session: Arc<Semaphore>,
     handoff: Arc<Handoff>,
+    input: &'static str,
+    monitor: Option<PathBuf>,
 }
 
 impl Control {
@@ -94,7 +99,33 @@ impl Control {
             pairing,
             session,
             handoff,
+            input: "unavailable",
+            monitor: None,
         })
+    }
+
+    pub(super) async fn with_desktop(mut self, backend: Option<&Backend>) -> Self {
+        self.input = match backend {
+            Some(Backend::X11 { .. }) => "x11",
+            Some(Backend::Wayland {
+                input_socket: Some(_),
+                monitor_permission,
+                ..
+            }) => {
+                if let Some(path) = monitor_permission {
+                    self.monitor = Some(path.lock().await.clone());
+                }
+                "hyprland"
+            }
+            Some(Backend::Wayland { .. }) => {
+                let available = timeout(Duration::from_secs(2), portal::probe())
+                    .await
+                    .is_ok_and(|value| value["keyboard_and_pointer_available"] == true);
+                if available { "portal" } else { "unavailable" }
+            }
+            None => "unavailable",
+        };
+        self
     }
 
     pub(super) async fn run(self, mut stopped: watch::Receiver<bool>) -> Result<()> {
@@ -189,6 +220,14 @@ impl Control {
 
     fn status(&self) -> Result<Value> {
         let (devices, invitation) = self.pairing.local_status()?;
+        let monitor = match &self.monitor {
+            Some(path) if monitor_permission::load(path).is_ok_and(|token| token.is_some()) => {
+                "saved"
+            }
+            Some(_) => "approval_required",
+            None if self.input == "x11" => "x11",
+            None => "portal",
+        };
         Ok(json!({
             "ok": true,
             "transport": if self.invite.tailnet { "tailnet" } else { "lan" },
@@ -200,6 +239,8 @@ impl Control {
             "handoff_device": self.handoff.candidate(),
             "invitation_seconds": invitation.map_or(0, |time| time.as_millis().div_ceil(1000)),
             "file_root": self.invite.file_scope,
+            "input": self.input,
+            "monitor": monitor,
         }))
     }
 }

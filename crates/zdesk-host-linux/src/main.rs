@@ -643,7 +643,9 @@ async fn serve(
                     .handoff
                     .clone()
                     .context("Missing dashboard handoff control")?,
-            )?;
+            )?
+            .with_desktop(sessions.backend.as_ref())
+            .await;
             tasks.spawn(dashboard.run(stopped.clone()));
             None
         } else {

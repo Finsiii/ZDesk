@@ -2,7 +2,19 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-config="${XDG_CONFIG_HOME:-$HOME/.config}/zdesk"
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+config="$config_home/zdesk"
+if [[ "${1:-}" == --login ]]; then
+    [[ -f "$config_home/autostart/com.zerobits.zdesk.host.desktop" ]] || exit 0
+    session_vars=()
+    for variable in DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY; do
+        [[ -z "${!variable:-}" ]] || session_vars+=("$variable")
+    done
+    if (( ${#session_vars[@]} > 0 )); then
+        systemctl --user import-environment "${session_vars[@]}"
+    fi
+    exec systemctl --user start --no-block zdesk-dashboard-host.service
+fi
 runtime="${RUNTIME_DIRECTORY:?Start the ZDesk dashboard user service}"
 share="$HOME/ZDesk-Share"
 
@@ -32,6 +44,11 @@ display=()
 if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]]; then
     display=(--wayland)
     input_socket="${XDG_RUNTIME_DIR:-}/hypr/${HYPRLAND_INSTANCE_SIGNATURE:-}/zdesk-input.sock"
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && ! -S "$input_socket" && -r "$PWD/zdesk-hyprland.so" ]]; then
+        if ! timeout 4s hyprctl plugin load "$PWD/zdesk-hyprland.so" >/dev/null; then
+            printf 'ZDesk Hyprland input could not load. Check the plugin build against this compositor version.\n' >&2
+        fi
+    fi
     if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -S "$input_socket" ]]; then
         display+=(--hyprland-input --monitor-permission "$config/monitor-permission")
     fi

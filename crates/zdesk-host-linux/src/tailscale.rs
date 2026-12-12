@@ -27,7 +27,9 @@ pub(super) async fn serve(
     let handshakes = Arc::new(Semaphore::new(4));
     let port = listener.port();
     let mut listener_epoch = node.listener_epoch();
-    let mut network = interval(Duration::from_secs(2));
+    let mut outage_epoch = node.outage_epoch();
+    let mut session_stop = watch::channel(false).0;
+    let mut network = interval(Duration::from_secs(1));
     network.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut tasks = JoinSet::new();
     loop {
@@ -53,8 +55,16 @@ pub(super) async fn serve(
                     Ok(accepted) => accepted,
                     Err(error) => {
                         tracing::warn!(%error, "reopening the Tailscale listener");
+                        let current_outage = node.outage_epoch();
+                        if current_outage != outage_epoch {
+                            outage_epoch = current_outage;
+                            session_stop.send_replace(true);
+                            session_stop = watch::channel(false).0;
+                            tracing::info!("released stale Tailscale sessions after the host network recovered");
+                        }
                         drop(listener);
                         let Some(reopened) = reopen_listener(&node, port, &mut stopped).await else {
+                            session_stop.send_replace(true);
                             while let Some(result) = tasks.join_next().await {
                                 result?;
                             }
@@ -69,7 +79,7 @@ pub(super) async fn serve(
                 let node = node.clone();
                 let session = session.clone();
                 let sessions = sessions.clone();
-                let mut stopped = stopped.clone();
+                let mut stopped = session_stop.subscribe();
                 tasks.spawn(async move {
                     let accepted = tokio::select! {
                         _ = stopped.changed() => return,
@@ -120,6 +130,7 @@ pub(super) async fn serve(
             }
         }
     }
+    session_stop.send_replace(true);
     drop(listener);
     while let Some(result) = tasks.join_next().await {
         result?;

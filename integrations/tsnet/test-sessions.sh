@@ -23,7 +23,7 @@ if [[ "${1:-}" != --inside ]]; then
     fi
     cd "$stage"
     for relay in false true; do
-        unshare --map-auto --map-root-user --user --net -- bash -eu -c '
+        unshare --fork --kill-child --pid --map-auto --map-root-user --user --net -- bash -eu -c '
             ip link set lo up
             ip link add lab-peer type veth peer name lab-return
             ip address add 192.0.2.1/30 dev lab-peer
@@ -46,7 +46,7 @@ if [[ "${1:-}" != --inside ]]; then
                 done
                 if [[ -e "$ZDESK_ROUTE_TEST/ready" ]]; then
                     ip link set lab-peer down
-                    sleep 3
+                    sleep 6
                     ip link set lab-peer up
                     ip route replace default dev lab-peer
                 fi
@@ -66,6 +66,11 @@ export ZDESK_TSNET_LIBRARY="$PWD/target/tsnet/libzdesk_tsnet.so"
 source scripts/lib/isolated-x11.sh
 coordinator=
 cleanup() {
+    if [[ -n "$fixture_host" ]]; then
+        kill "$fixture_host" 2>/dev/null || true
+        wait "$fixture_host" 2>/dev/null || true
+        fixture_host=
+    fi
     if [[ -n "$coordinator" ]]; then kill "$coordinator" 2>/dev/null || true; wait "$coordinator" 2>/dev/null || true; fi
     fixture_cleanup
 }
@@ -131,6 +136,7 @@ if [[ -n "${ZDESK_ROUTE_TEST:-}" ]]; then
     done
     grep -q 'host network route restored' "$fixture/host.log"
     grep -q 'Tailscale listener restored' "$fixture/host.log"
+    grep -q 'released stale Tailscale sessions after the host network recovered' "$fixture/host.log"
     check_metrics
     printf 'Host route restored the original listener and accepted the existing device grant\n'
     exit

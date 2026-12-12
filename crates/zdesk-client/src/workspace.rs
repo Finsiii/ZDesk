@@ -110,7 +110,7 @@ pub(crate) fn open(
                     return;
                 }
                 Err(_) => {
-                    if !recovery.retry_route(provider, &mut route, &mut stopped).await {
+                    if !recovery.retry_route(provider, route.as_ref(), &mut stopped).await {
                         break;
                     }
                     continue;

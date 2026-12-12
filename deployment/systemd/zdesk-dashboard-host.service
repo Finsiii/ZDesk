@@ -12,3 +12,5 @@ RuntimeDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
 TimeoutStopSec=12s
+Restart=on-failure
+RestartSec=8s

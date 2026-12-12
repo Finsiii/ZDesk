@@ -236,6 +236,27 @@ those paths in an isolated network fixture. See the
 Coturn template, and endpoint profiles. [STATUS.md](STATUS.md) records the
 verified environments.
 
+### Start the Linux host at graphical login
+
+Turn on **This computer → Start at graphical login** in the installed
+dashboard. The host uses the connection and account from its last start.
+It can serve paired devices after graphical login, including after a reboot.
+
+On Hyprland, `ZDESK_INSTALL_HYPRLAND_INPUT=1 scripts/install-dashboard-linux.sh`
+builds and installs the compositor input plugin for the local Hyprland ABI.
+The host starts the plugin when needed and the dashboard reports input
+availability and whether a monitor permission has been saved. The portal
+still decides whether the saved permission can be restored. If Hyprland runs
+without an XDG autostart runner, add the login hook to its configuration.
+
+```ini
+exec-once = ~/.local/lib/zdesk/zdesk-dashboard-host --login
+exec-shutdown = systemctl --user stop zdesk-dashboard-host.service
+```
+
+The hook checks the same dashboard toggle. Screen lock and compositor
+authorization still apply.
+
 When another trusted device opens a desktop session while the dashboard host
 is busy, **This computer** displays the waiting device. Choose **Hand off**
 to release the first session and admit the waiting device. The host continues

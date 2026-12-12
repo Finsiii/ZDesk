@@ -157,7 +157,7 @@ impl Route {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(node) = &self.tailscale {
             let pinned = decode_certificate(profile)?;
-            let (stream, overlay) = node.open_session(self.address).await?;
+            let (stream, overlay) = node.open_session_with_attempts(self.address, 1).await?;
             return ClientSession::connect_overlay_requested(
                 stream, identity, pinned, overlay, height,
             )
@@ -174,7 +174,7 @@ impl Route {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(node) = &self.tailscale {
             let pinned = decode_certificate(profile)?;
-            let (stream, overlay) = node.open_session(self.address).await?;
+            let (stream, overlay) = node.open_session_with_attempts(self.address, 1).await?;
             return WorkspaceSession::connect_overlay(stream, identity, pinned, overlay).await;
         }
         WorkspaceSession::connect_profile(self.address, identity, profile).await
@@ -190,6 +190,13 @@ impl Route {
             };
         }
         None
+    }
+
+    pub(crate) async fn refresh_overlay(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(node) = &self.tailscale {
+            node.refresh_route().await;
+        }
     }
 }
 

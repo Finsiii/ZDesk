@@ -82,7 +82,7 @@ impl Recovery {
     }
 
     pub(crate) async fn next_attempt(&mut self, stop: &mut watch::Receiver<bool>) -> bool {
-        let delay = retry_delay(self.attempt);
+        let delay = retry_delay(self.attempt.min(4));
         self.attempt = self.attempt.saturating_add(1);
         tokio::select! {
             biased;
@@ -95,18 +95,18 @@ impl Recovery {
     pub(crate) async fn retry_route(
         &mut self,
         provider: Provider,
-        route: &mut Option<Route>,
+        route: Option<&Route>,
         stop: &mut watch::Receiver<bool>,
     ) -> bool {
         if provider == Provider::Tailscale
             && self.attempt % 4 == 2
             && self.is_online()
-            && let Some(stale) = route.take()
+            && let Some(route) = route
         {
             tokio::select! {
                 biased;
                 _ = stop.changed() => return false,
-                _ = timeout(Duration::from_secs(6), tokio::task::spawn_blocking(move || drop(stale))) => {}
+                _ = timeout(Duration::from_secs(2), route.refresh_overlay()) => {}
             }
         }
         self.next_attempt(stop).await

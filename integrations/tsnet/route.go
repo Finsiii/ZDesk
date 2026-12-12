@@ -12,19 +12,25 @@ import (
 type routeRecovery struct {
 	name     string
 	sequence uint64
+	lostAt   time.Time
 }
 
-func (r *routeRecovery) change(name string, viable bool) uint64 {
+func (r *routeRecovery) change(name string, viable bool, now time.Time) (uint64, bool) {
 	if !viable {
+		if r.lostAt.IsZero() {
+			r.lostAt = now
+		}
 		r.name = ""
-		return 0
+		return 0, false
 	}
 	if name == "" || name == r.name {
-		return 0
+		return 0, false
 	}
+	interrupted := !r.lostAt.IsZero() && now.Sub(r.lostAt) >= 3*time.Second
+	r.lostAt = time.Time{}
 	r.name = name
 	r.sequence++
-	return r.sequence
+	return r.sequence, interrupted
 }
 
 func (n *node) watchDefaultRoute() {
@@ -33,8 +39,7 @@ func (n *node) watchDefaultRoute() {
 	}
 	system := n.server.Sys()
 	monitor, monitored := system.NetMon.GetOK()
-	magicsock, available := system.MagicSock.GetOK()
-	if !monitored || !available {
+	if !monitored {
 		return
 	}
 	var mu sync.Mutex
@@ -42,7 +47,7 @@ func (n *node) watchDefaultRoute() {
 	state := routeRecovery{name: monitor.InterfaceState().DefaultRouteInterface}
 	monitor.RegisterChangeCallback(func(delta *netmon.ChangeDelta) {
 		mu.Lock()
-		sequence := state.change(delta.DefaultRouteInterface, delta.DefaultInterfaceMaybeViable)
+		sequence, interrupted := state.change(delta.DefaultRouteInterface, delta.DefaultInterfaceMaybeViable, time.Now())
 		if !delta.DefaultInterfaceMaybeViable || sequence != 0 {
 			pending.Store(sequence)
 		}
@@ -51,11 +56,26 @@ func (n *node) watchDefaultRoute() {
 			return
 		}
 		time.AfterFunc(time.Second, func() {
-			if n.ctx.Err() == nil && pending.Load() == sequence {
-				magicsock.Rebind()
-				magicsock.ReSTUN("zdesk-default-route-restored")
-				n.listenerEpoch.Store(sequence)
+			if n.ctx.Err() != nil || pending.Load() != sequence {
+				return
 			}
+			n.refreshRoute("zdesk-default-route-restored")
+			mu.Lock()
+			defer mu.Unlock()
+			if pending.Load() != sequence {
+				return
+			}
+			if interrupted {
+				n.outageEpoch.Store(sequence)
+			}
+			n.listenerEpoch.Store(sequence)
 		})
 	})
+}
+
+func (n *node) refreshRoute(reason string) {
+	if magicsock, ok := n.server.Sys().MagicSock.GetOK(); ok && n.ctx.Err() == nil {
+		magicsock.Rebind()
+		magicsock.ReSTUN(reason)
+	}
 }

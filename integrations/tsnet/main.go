@@ -100,6 +100,21 @@ func zdesk_tsnet_listener_epoch(handle C.int64_t) C.uint64_t {
 	return 0
 }
 
+//export zdesk_tsnet_outage_epoch
+func zdesk_tsnet_outage_epoch(handle C.int64_t) C.uint64_t {
+	if n := findNode(int64(handle)); n != nil {
+		return C.uint64_t(n.outageEpoch.Load())
+	}
+	return 0
+}
+
+//export zdesk_tsnet_refresh_route
+func zdesk_tsnet_refresh_route(handle C.int64_t) {
+	if n := findNode(int64(handle)); n != nil {
+		n.refreshRoute("zdesk-peer-unreachable")
+	}
+}
+
 //export zdesk_tsnet_dial
 func zdesk_tsnet_dial(handle C.int64_t, remoteAddress *C.char) C.int {
 	node := findNode(int64(handle))

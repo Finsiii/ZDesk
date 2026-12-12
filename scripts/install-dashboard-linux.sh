@@ -19,6 +19,10 @@ install -d "$prefix/lib/zdesk"
 install -m 755 target/release/{zdesk-host,libzdesk_client.so} "$bridge" \
     target/linux-dashboard/zdesk-desktop target/linux-dashboard/dashboard/zdesk-dashboard \
     deployment/linux/zdesk-dashboard-host "$prefix/lib/zdesk/"
+if [[ "${ZDESK_INSTALL_HYPRLAND_INPUT:-0}" == 1 ]]; then
+    make -B -C integrations/hyprland
+    install -m 755 integrations/hyprland/zdesk-hyprland.so "$prefix/lib/zdesk/"
+fi
 install -d "$prefix/bin"
 ln -sfn ../lib/zdesk/zdesk-dashboard "$prefix/bin/zdesk-dashboard"
 install -D -m 644 deployment/systemd/zdesk-dashboard-host.service \

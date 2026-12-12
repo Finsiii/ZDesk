@@ -409,6 +409,28 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         text: window.transportLabel
                                     }
+                                    Body {
+                                        visible: window.online && host.input.length > 0
+                                        Layout.fillWidth: true
+                                        text: host.input === "hyprland" ? qsTr("Hyprland input ready")
+                                            : host.input === "portal" || host.input === "x11" ? qsTr("Keyboard and pointer ready")
+                                            : qsTr("Keyboard and pointer unavailable")
+                                        color: host.input === "unavailable" ? window.attention : window.secondary
+                                    }
+                                    Body {
+                                        visible: window.online && host.monitor.length > 0
+                                        Layout.fillWidth: true
+                                        text: host.monitor === "saved" ? qsTr("Monitor permission saved")
+                                            : host.monitor === "x11" ? qsTr("Monitor capture ready")
+                                            : qsTr("Monitor selection requires local approval")
+                                        color: host.monitor === "approval_required" ? window.attention : window.secondary
+                                    }
+                                    Action {
+                                        visible: window.online && host.monitor === "approval_required"
+                                        text: host.monitorApprovalBusy ? qsTr("Waiting for monitor selection…") : qsTr("Approve monitor")
+                                        enabled: !host.inUse && !host.monitorApprovalBusy
+                                        onClicked: host.approveMonitor()
+                                    }
                                 }
                                 TextEdit {
                                     visible: window.online && host.address.length > 0 && window.width >= 850
@@ -488,6 +510,11 @@ ApplicationWindow {
                                         text: qsTr("Shared path  %1").arg(host.fileRoot)
                                         wrapMode: Text.Wrap
                                     }
+                                    Option {
+                                        text: qsTr("Start at graphical login")
+                                        checked: host.startAtLogin
+                                        onToggled: host.setStartAtLogin(checked)
+                                    }
                                 }
                             }
 
@@ -511,7 +538,12 @@ ApplicationWindow {
                                         columns: width >= 355 ? 2 : 1
                                         rowSpacing: 1
                                         columnSpacing: 15
-                                        Option { id: control; text: qsTr("Keyboard and pointer"); checked: true }
+                                        Option {
+                                            id: control
+                                            text: qsTr("Keyboard and pointer")
+                                            enabled: host.input !== "unavailable"
+                                            checked: enabled
+                                        }
                                         Option { id: metrics; text: qsTr("System metrics"); checked: true }
                                         Option { id: files; text: qsTr("Read files") }
                                         Option { id: terminal; text: qsTr("Remote terminal") }
@@ -528,7 +560,7 @@ ApplicationWindow {
                                         text: qsTr("Show pairing QR")
                                         primary: true
                                         enabled: window.online
-                                        onClicked: host.pair(control.checked, metrics.checked, files.checked, terminal.checked)
+                                        onClicked: host.pair(control.enabled && control.checked, metrics.checked, files.checked, terminal.checked)
                                     }
                                 }
                             }

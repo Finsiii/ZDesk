@@ -134,7 +134,8 @@ internal fun SessionWaiting(
             Text(
                 when {
                     !phoneOnline -> "Phone is offline"
-                    reconnecting -> "Reconnecting to the laptop…"
+                    reconnecting && phoneInternet == true -> "Laptop unreachable"
+                    reconnecting -> "Reconnecting…"
                     else -> "Connecting…"
                 },
                 color = if (!phoneOnline || reconnecting) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
@@ -145,7 +146,7 @@ internal fun SessionWaiting(
                     !phoneOnline -> "ZDesk will reconnect when the phone has a network again."
                     reconnecting && phoneInternet == false ->
                         "The phone has a network. Android hasn’t verified its internet access. ZDesk will keep trying to reach $deviceName."
-                    reconnecting -> "The phone has a network. ZDesk can’t reach $deviceName yet and will keep trying. The interruption may be at the laptop or along the route."
+                    reconnecting -> "ZDesk will keep trying to reach $deviceName. Check the laptop or its network if the interruption continues."
                     else -> "Authenticating $deviceName."
                 },
                 textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant,

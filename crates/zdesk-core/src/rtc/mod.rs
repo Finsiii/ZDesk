@@ -199,7 +199,7 @@ impl Peer {
         settings.set_sctp_max_message_size_can_receive(max_record_bytes as u32);
         settings.set_ip_filter(Box::new(move |ip| ip == local_ip));
         let (disconnected, failed) = if matches!(&transport, PeerTransport::Overlay(_)) {
-            (8, 12)
+            (5, 5)
         } else {
             (4, 6)
         };
