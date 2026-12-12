@@ -456,13 +456,6 @@ impl Node {
         self.address
     }
 
-    pub fn listener_epoch(&self) -> u64 {
-        self.api.listener_epoch.map_or(0, |epoch| {
-            // The node handle remains owned for the duration of the bridge call.
-            unsafe { epoch(self.handle) }
-        })
-    }
-
     pub fn outage_epoch(&self) -> u64 {
         // The bridge reads an atomic counter from the live node handle.
         self.api

@@ -165,6 +165,18 @@ fn main() -> Result<()> {
         .build()?;
     let result = runtime.block_on(run());
     runtime.shutdown_timeout(Duration::from_secs(3));
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<tailscale::RestartAfterOutage>())
+    {
+        use std::os::unix::process::CommandExt;
+
+        tracing::info!("restarting the embedded Tailscale host transport");
+        return Err(std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .exec())
+        .context("restart the ZDesk host after the network changed");
+    }
     result
 }
 
@@ -617,7 +629,11 @@ async fn serve(
                 stopped,
             )
             .await;
-            if managed_dashboard {
+            if managed_dashboard
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<tailscale::RestartAfterOutage>())
+            {
                 result?;
             } else if let Err(error) = result {
                 tracing::warn!(%error, "Tailscale listener stopped");
@@ -669,10 +685,10 @@ async fn serve(
         None => None,
     };
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    loop {
+    let outcome = loop {
         tokio::select! {
-            result = tokio::signal::ctrl_c() => { result?; break; }
-            _ = terminate.recv() => break,
+            result = tokio::signal::ctrl_c() => break result.map_err(anyhow::Error::from),
+            _ = terminate.recv() => break Ok(()),
             renewed = async {
                 match &mut renew_invite {
                     Some(receive) => receive.recv().await,
@@ -687,7 +703,11 @@ async fn serve(
                     tracing::warn!(%error, "could not create a new pairing QR");
                 }
             }
-            Some(result) = tasks.join_next() => result??,
+            Some(result) = tasks.join_next() => {
+                if let Err(error) = result.context("host task stopped").and_then(|result| result) {
+                    break Err(error);
+                }
+            },
             accepted = async {
                 match &listener {
                     Some(listener) => listener.accept().await,
@@ -772,7 +792,7 @@ async fn serve(
                 });
             }
         }
-    }
+    };
     stop.send_replace(true);
     drop(listener);
     let cleanup = async {
@@ -781,11 +801,14 @@ async fn serve(
         }
         Ok::<_, anyhow::Error>(())
     };
-    match timeout(Duration::from_secs(6), cleanup).await {
-        Ok(result) => result?,
-        Err(_) => tracing::warn!("host shutdown timed out while releasing sessions"),
-    }
-    Ok(())
+    let cleanup = match timeout(Duration::from_secs(6), cleanup).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("host shutdown timed out while releasing sessions");
+            Ok(())
+        }
+    };
+    outcome.and(cleanup)
 }
 
 async fn stream(

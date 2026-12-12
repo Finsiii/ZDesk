@@ -45,8 +45,7 @@ type node struct {
 	cancel context.CancelFunc
 	lock   *os.File
 
-	listenerEpoch atomic.Uint64
-	outageEpoch   atomic.Uint64
+	outageEpoch atomic.Uint64
 }
 
 type listener struct {

@@ -1,11 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::{
     net::UnixStream,
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{MissedTickBehavior, interval, sleep},
+    time::{MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
 use zdesk_core::{
     rtc::{HostSession, OverlayTransport, WorkspaceSession},
@@ -26,51 +26,41 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let handshakes = Arc::new(Semaphore::new(4));
     let port = listener.port();
-    let mut listener_epoch = node.listener_epoch();
-    let mut outage_epoch = node.outage_epoch();
-    let mut session_stop = watch::channel(false).0;
+    let outage_epoch = node.outage_epoch();
+    let session_stop = watch::channel(false).0;
     let mut network = interval(Duration::from_secs(1));
     network.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut tasks = JoinSet::new();
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = stopped.changed() => break,
-            Some(result) = tasks.join_next() => result?,
-            accepted = async {
-                loop {
-                    tokio::select! {
-                        result = listener.accept() => return result,
-                        _ = network.tick() => {
-                            let current = node.listener_epoch();
-                            if current != listener_epoch {
-                                listener_epoch = current;
-                                bail!("host network route restored");
-                            }
-                        }
-                    }
+            _ = stopped.changed() => break Ok(()),
+            _ = network.tick() => {
+                if node.outage_epoch() != outage_epoch {
+                    break Err(RestartAfterOutage.into());
                 }
-            } => {
+            }
+            Some(result) = tasks.join_next() => result?,
+            accepted = listener.accept() => {
                 let (socket, remote) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         tracing::warn!(%error, "reopening the Tailscale listener");
-                        let current_outage = node.outage_epoch();
-                        if current_outage != outage_epoch {
-                            outage_epoch = current_outage;
+                        if let Err(error) = close_listener(listener).await {
                             session_stop.send_replace(true);
-                            session_stop = watch::channel(false).0;
-                            tracing::info!("released stale Tailscale sessions after the host network recovered");
+                            let _ = drain(&mut tasks).await;
+                            tokio::task::spawn_blocking(move || drop(node));
+                            return Err(error);
                         }
-                        drop(listener);
-                        let Some(reopened) = reopen_listener(&node, port, &mut stopped).await else {
-                            session_stop.send_replace(true);
-                            while let Some(result) = tasks.join_next().await {
-                                result?;
+                        match reopen_listener(&node, port, &mut stopped).await {
+                            Ok(Some(reopened)) => listener = reopened,
+                            result => {
+                                session_stop.send_replace(true);
+                                let cleanup = drain(&mut tasks).await;
+                                tokio::task::spawn_blocking(move || drop(node));
+                                return result.map(|_| ()).and(cleanup);
                             }
-                            return Ok(());
-                        };
-                        listener = reopened;
+                        }
                         continue;
                     }
                 };
@@ -129,12 +119,42 @@ pub(super) async fn serve(
                 });
             }
         }
-    }
+    };
     session_stop.send_replace(true);
-    drop(listener);
-    while let Some(result) = tasks.join_next().await {
-        result?;
+    let (closed, cleaned) = tokio::join!(close_listener(listener), drain(&mut tasks));
+    tokio::task::spawn_blocking(move || drop(node));
+    result.and(closed).and(cleaned)
+}
+
+#[derive(Debug)]
+pub(super) struct RestartAfterOutage;
+
+impl std::fmt::Display for RestartAfterOutage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Tailscale host transport requires a fresh process")
     }
+}
+
+impl std::error::Error for RestartAfterOutage {}
+
+async fn drain(tasks: &mut JoinSet<()>) -> Result<()> {
+    timeout(Duration::from_secs(4), async {
+        while let Some(result) = tasks.join_next().await {
+            result?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| RestartAfterOutage)?
+}
+
+async fn close_listener(listener: Listener) -> Result<()> {
+    timeout(
+        Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || drop(listener)),
+    )
+    .await
+    .map_err(|_| RestartAfterOutage)??;
     Ok(())
 }
 
@@ -142,22 +162,34 @@ async fn reopen_listener(
     node: &Arc<Node>,
     port: u16,
     stopped: &mut watch::Receiver<bool>,
-) -> Option<Listener> {
+) -> Result<Option<Listener>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut delay = Duration::from_millis(250);
     loop {
         tokio::select! {
             biased;
-            _ = stopped.changed() => return None,
+            _ = stopped.changed() => return Ok(None),
             _ = sleep(delay) => {}
         }
-        match node.listen(port) {
+        let node = node.clone();
+        let result = tokio::select! {
+            biased;
+            _ = stopped.changed() => return Ok(None),
+            result = timeout_at(deadline, tokio::task::spawn_blocking(move || node.listen(port))) => {
+                result.map_err(|_| RestartAfterOutage)??
+            }
+        };
+        match result {
             Ok(listener) => {
                 tracing::info!("Tailscale listener restored");
-                return Some(listener);
+                return Ok(Some(listener));
             }
             Err(error) => tracing::debug!(%error, "Tailscale listener reopening deferred"),
         }
-        delay = (delay * 2).min(Duration::from_secs(10));
+        if tokio::time::Instant::now() >= deadline {
+            return Err(RestartAfterOutage.into());
+        }
+        delay = (delay * 2).min(Duration::from_secs(1));
     }
 }
 

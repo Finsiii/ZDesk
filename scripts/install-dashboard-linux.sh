@@ -8,9 +8,7 @@ desktop="${XDG_DATA_HOME:-$prefix/share}/applications"
 bridge="$PWD/target/tsnet/libzdesk_tsnet.so"
 
 cargo build --locked --release -p zdesk-host-linux -p zdesk-client -j "${CARGO_BUILD_JOBS:-2}"
-if [[ ! -s "$bridge" ]]; then
-    integrations/tsnet/build.sh "$bridge"
-fi
+integrations/tsnet/build.sh "$bridge"
 cmake -S clients/desktop -B target/linux-dashboard -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DZDESK_CORE_LIBRARY="$PWD/target/release/libzdesk_client.so"
 cmake --build target/linux-dashboard -j "${CARGO_BUILD_JOBS:-2}"

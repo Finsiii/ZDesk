@@ -3,13 +3,15 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
 if [[ "${1:-}" != --inside ]]; then
-    cargo build --workspace --locked
-    integrations/tsnet/build.sh "$PWD/target/tsnet/libzdesk_tsnet.so"
-    (
-        cd integrations/tsnet
-        "${GO:-go}" build -mod=readonly -p "${GO_JOBS:-2}" -tags ts_omit_logtail \
-            -o ../../target/tsnet/zdesk-tsnet-fixture ./cmd/fixture
-    )
+    if [[ "${ZDESK_SKIP_BUILD:-0}" != 1 ]]; then
+        cargo build --workspace --locked
+        integrations/tsnet/build.sh "$PWD/target/tsnet/libzdesk_tsnet.so"
+        (
+            cd integrations/tsnet
+            "${GO:-go}" build -mod=readonly -p "${GO_JOBS:-2}" -tags ts_omit_logtail \
+                -o ../../target/tsnet/zdesk-tsnet-fixture ./cmd/fixture
+        )
+    fi
     stage="$(mktemp -d)"
     trap 'rm -rf -- "$stage"' EXIT
     chmod 755 "$stage"
@@ -39,17 +41,23 @@ if [[ "${1:-}" != --inside ]]; then
                 setpriv --reuid 1 --regid 1 --clear-groups -- integrations/tsnet/test-sessions.sh --inside &
                 child=$!
                 trap '"'"'kill "$child" 2>/dev/null || true; rm -rf -- "$ZDESK_ROUTE_TEST"'"'"' EXIT
-                for _ in {1..400}; do
-                    if [[ -e "$ZDESK_ROUTE_TEST/ready" ]]; then break; fi
-                    kill -0 "$child" 2>/dev/null || break
-                    sleep .1
-                done
-                if [[ -e "$ZDESK_ROUTE_TEST/ready" ]]; then
+                for cycle in 1 2; do
+                    for _ in {1..400}; do
+                        if [[ -e "$ZDESK_ROUTE_TEST/ready-$cycle" ]]; then break; fi
+                        kill -0 "$child" 2>/dev/null || break
+                        sleep .1
+                    done
+                    [[ -e "$ZDESK_ROUTE_TEST/ready-$cycle" ]] || break
+                    nft add table inet zdesk_fixture
+                    nft "add chain inet zdesk_fixture output { type filter hook output priority 0; policy accept; }"
+                    nft "add rule inet zdesk_fixture output meta l4proto { tcp, udp } drop"
                     ip link set lab-peer down
+                    touch "$ZDESK_ROUTE_TEST/blocked-$cycle"
                     sleep 6
+                    nft delete table inet zdesk_fixture
                     ip link set lab-peer up
                     ip route replace default dev lab-peer
-                fi
+                done
                 wait "$child"
                 exit
             fi
@@ -128,17 +136,29 @@ check_metrics() {
 }
 if [[ -n "${ZDESK_ROUTE_TEST:-}" ]]; then
     check_metrics
-    touch "$ZDESK_ROUTE_TEST/ready"
-    for _ in {1..140}; do
-        if grep -q 'Tailscale listener restored' "$fixture/host.log"; then break; fi
-        kill -0 "$fixture_host"
-        sleep .1
+    for cycle in 1 2; do
+        touch "$ZDESK_ROUTE_TEST/ready-$cycle"
+        for _ in {1..60}; do
+            if [[ -e "$ZDESK_ROUTE_TEST/blocked-$cycle" ]]; then break; fi
+            sleep .1
+        done
+        test -e "$ZDESK_ROUTE_TEST/blocked-$cycle"
+        if timeout --foreground --kill-after=1s 2s target/debug/zdesk-client workspace "${client[@]}" --request '{"op":"metrics"}' \
+            >"$fixture/interrupted-client.log" 2>&1; then
+            printf 'Fixture traffic remained reachable during a simulated outage\n' >&2
+            exit 1
+        fi
+        for _ in {1..240}; do
+            if (( $(grep -c 'ZDesk Tailscale listener ready' "$fixture/host.log") >= cycle + 1 )); then break; fi
+            kill -0 "$fixture_host"
+            sleep .1
+        done
+        (( $(grep -c 'restarting the embedded Tailscale host transport' "$fixture/host.log") == cycle ))
+        latest="$(sed -nE '/ZDesk Tailscale listener ready/s/.*address=([0-9.]+:[0-9]+).*/\1/p' "$fixture/host.log" | tail -1)"
+        [[ "$latest" == "$address" ]]
+        check_metrics
+        printf 'Cycle %s rebuilt the host overlay and accepted the existing device grant\n' "$cycle"
     done
-    grep -q 'host network route restored' "$fixture/host.log"
-    grep -q 'Tailscale listener restored' "$fixture/host.log"
-    grep -q 'released stale Tailscale sessions after the host network recovered' "$fixture/host.log"
-    check_metrics
-    printf 'Host route restored the original listener and accepted the existing device grant\n'
     exit
 fi
 timeout 40 target/debug/zdesk-client test "${client[@]}" --exercise-input --frames 30 \

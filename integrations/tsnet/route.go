@@ -48,6 +48,13 @@ func (n *node) watchDefaultRoute() {
 	monitor.RegisterChangeCallback(func(delta *netmon.ChangeDelta) {
 		mu.Lock()
 		sequence, interrupted := state.change(delta.DefaultRouteInterface, delta.DefaultInterfaceMaybeViable, time.Now())
+		if delta.TimeJumped() && delta.DefaultInterfaceMaybeViable {
+			if sequence == 0 {
+				state.sequence++
+				sequence = state.sequence
+			}
+			interrupted = true
+		}
 		if !delta.DefaultInterfaceMaybeViable || sequence != 0 {
 			pending.Store(sequence)
 		}
@@ -59,16 +66,16 @@ func (n *node) watchDefaultRoute() {
 			if n.ctx.Err() != nil || pending.Load() != sequence {
 				return
 			}
-			n.refreshRoute("zdesk-default-route-restored")
-			mu.Lock()
-			defer mu.Unlock()
-			if pending.Load() != sequence {
+			if interrupted {
+				mu.Lock()
+				defer mu.Unlock()
+				if pending.Load() != sequence {
+					return
+				}
+				n.outageEpoch.Store(sequence)
 				return
 			}
-			if interrupted {
-				n.outageEpoch.Store(sequence)
-			}
-			n.listenerEpoch.Store(sequence)
+			n.refreshRoute("zdesk-default-route-restored")
 		})
 	})
 }

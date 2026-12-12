@@ -92,14 +92,6 @@ func zdesk_tsnet_close(handle C.int64_t) {
 	closeNode(int64(handle))
 }
 
-//export zdesk_tsnet_listener_epoch
-func zdesk_tsnet_listener_epoch(handle C.int64_t) C.uint64_t {
-	if n := findNode(int64(handle)); n != nil {
-		return C.uint64_t(n.listenerEpoch.Load())
-	}
-	return 0
-}
-
 //export zdesk_tsnet_outage_epoch
 func zdesk_tsnet_outage_epoch(handle C.int64_t) C.uint64_t {
 	if n := findNode(int64(handle)); n != nil {

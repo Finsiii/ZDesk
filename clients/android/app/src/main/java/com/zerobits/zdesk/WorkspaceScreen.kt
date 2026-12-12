@@ -98,7 +98,8 @@ internal fun WorkspaceScreen(
     disconnect: () -> Unit,
 ) {
     if (details.state != "connected") {
-        SessionWaiting(deviceName, details.state == "reconnecting", phoneOnline, phoneInternet, disconnect)
+        SessionWaiting(deviceName, details.state == "reconnecting", details.reconnectAttempt,
+            phoneOnline, phoneInternet, disconnect)
         return
     }
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0

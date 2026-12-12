@@ -119,7 +119,8 @@ internal fun SessionIconButton(
 
 @Composable
 internal fun SessionWaiting(
-    deviceName: String, reconnecting: Boolean, phoneOnline: Boolean, phoneInternet: Boolean?, cancel: () -> Unit,
+    deviceName: String, reconnecting: Boolean, retryAttempt: Int, phoneOnline: Boolean, phoneInternet: Boolean?,
+    cancel: () -> Unit,
 ) {
     Column(
         Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp),
@@ -152,6 +153,10 @@ internal fun SessionWaiting(
                 textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+            if (phoneOnline && reconnecting && retryAttempt >= 2) {
+                Text("Retry attempt $retryAttempt", style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         OutlinedButton(onClick = cancel, modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(vertical = 8.dp)) {
             Text("Cancel")

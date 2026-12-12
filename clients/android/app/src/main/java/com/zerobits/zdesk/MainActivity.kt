@@ -758,7 +758,8 @@ class MainActivity : ComponentActivity() {
         }
         val description = details
         if (description.state != "connected") {
-            SessionWaiting(deviceName, description.state == "reconnecting", phoneOnline, phoneInternet) { disconnect() }
+            SessionWaiting(deviceName, description.state == "reconnecting", description.reconnectAttempt,
+                phoneOnline, phoneInternet) { disconnect() }
             return
         }
         val path = when (description.connectionType) {
