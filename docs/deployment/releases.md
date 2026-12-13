@@ -19,18 +19,18 @@ gpg --verify "$archive.sha256.asc" "$archive.sha256" &&
 
 The build workflow compiles and tests Linux and builds Android on GitHub's
 runners. A `v0.1.x` tag must match the Cargo and Android versions. CI uploads
-the Linux bundle and one unsigned Android APK per architecture as workflow
-artifacts. Android release builds use R8 and resource shrinking. The
-OpenH264 software decoder is included in debug builds for Waydroid.
+the Linux bundle and an unsigned ARM64 Android APK as workflow artifacts.
+Android release builds use R8 and resource shrinking. Build x86-64 Android
+APKs locally for testing. Debug builds include the OpenH264 software decoder
+for Waydroid.
 
 Build release assets from the tagged revision. Use project release keys
 stored outside the repository. Sign the Linux checksum with GPG and the APK
 with the Android SDK's `apksigner`. Run `apksigner verify --print-certs` and
 `sha256sum --check` before uploading the signed artifacts to a GitHub
-prerelease. Name Android assets `zdesk-<version>-android-arm64-v8a.apk` and
-`zdesk-<version>-android-x86_64.apk`, and keep the APK signing key consistent
-across releases. Keep each architecture's R8 mapping file with the private
-build records for interpreting crash reports.
+prerelease. Name the Android asset `zdesk-<version>-android-arm64-v8a.apk` and
+keep the APK signing key consistent across releases. Keep the R8 mapping file
+with the private build records for interpreting crash reports.
 
 The repository pins the portable Dalek backend on x86-64 through
 `.cargo/config.toml`. RustSec documents this configuration as a mitigation

@@ -69,11 +69,11 @@ runs under your Linux user account.
 The release also provides a signed checksum and the preview public key.
 [Release verification and build instructions](docs/deployment/releases.md)
 
-On Android, download `zdesk-0.1.4-android-arm64-v8a.apk` for most physical
-phones, or `zdesk-0.1.4-android-x86_64.apk` for an x86-64 Android device. Both
-are signed release builds with embedded Tailscale. A previous APK installed
-through ADB may use a development signing key. Use the matching development
-build to update that installation while keeping its saved pairing.
+On Android, download `zdesk-0.1.4-android-arm64-v8a.apk` from the same release.
+The signed ARM64 APK includes embedded Tailscale. For Waydroid or another
+x86-64 Android device, follow the local build instructions below. A previous
+APK installed through ADB may use a development signing key. Use the matching
+development build to update that installation while keeping its saved pairing.
 
 ## Get connected
 
@@ -192,10 +192,10 @@ to `clients/android/app/build/outputs/apk/release/app-release-unsigned.apk`.
 Sign it with the Android release key using the SDK's [apksigner](https://developer.android.com/tools/apksigner).
 
 ```sh
-ZDESK_ANDROID_VARIANT=release ZDESK_BUILD_TSNET=1 scripts/build-android.sh
-apksigner sign --ks release.jks --out zdesk-android.apk \
+ZDESK_ANDROID_VARIANT=release ZDESK_ANDROID_ABI=arm64-v8a ZDESK_BUILD_TSNET=1 scripts/build-android.sh
+apksigner sign --ks release.jks --out zdesk-android-arm64-v8a.apk \
   clients/android/app/build/outputs/apk/release/app-release-unsigned.apk
-apksigner verify --print-certs zdesk-android.apk
+apksigner verify --print-certs zdesk-android-arm64-v8a.apk
 ```
 
 Use **Share my certificate** once to send the Android public certificate to the
