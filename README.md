@@ -16,7 +16,7 @@ Pair Android with a QR code and choose exactly what that device can access.
 
 [Download](https://github.com/Finsiii/ZDesk/releases)
 · [Pair a phone](#get-connected)
-· [Installation](#portable-linux-package)
+· [Install the Linux archive](#install-the-linux-archive)
 · [Networking](#internet-connectivity)
 · [Benchmarks](docs/benchmarks/linux-release-candidate.md)
 
@@ -29,16 +29,52 @@ Pair Android with a QR code and choose exactly what that device can access.
 | Remote desktop | Native video and audio, remote controls, monitor selection, trackpad, and stream resolution up to 4K UHD on compatible hardware |
 | Terminal | Interactive Linux PTY with ANSI colors, available shell profiles, native Android keyboard, and scrollback |
 | Files and system monitor | File browsing and transfers under the host's access policy, live resource metrics, and an on-demand process list |
-| Connectivity | Native LAN, self-hosted rendezvous with direct or TURN routing, and optional embedded Tailscale |
+| Connectivity | Embedded Tailscale as the default, native LAN for local connections, and self-hosted VPS with direct or TURN routing |
+
+## Install the Linux archive
+
+Download `zdesk-0.1.3-linux-x86_64-release.tar.gz` and its matching `.sha256`
+file from [GitHub Releases](https://github.com/Finsiii/ZDesk/releases).
+The preview bundle is built on Arch Linux for x86-64. It uses the installed
+Qt 6 and GStreamer runtime. Wayland capture also needs PipeWire and the
+desktop's ScreenCast portal.
+
+If you're upgrading a running host, choose **Stop host** in the dashboard
+before extracting the archive. Run these commands from the download folder.
+
+```sh
+cd ~/Downloads
+archive=zdesk-0.1.3-linux-x86_64-release.tar.gz
+sha256sum --check "$archive.sha256" &&
+  mkdir -p "$HOME/.local" &&
+  tar -xzf "$archive" -C "$HOME/.local" &&
+  systemctl --user daemon-reload
+```
+
+Run `~/.local/bin/zdesk-dashboard`. You can also open **ZDesk Dashboard** from
+your app menu when `~/.local/bin` is on your desktop session's `PATH`. The host
+runs under your Linux user account.
+The release also provides a signed checksum and the preview public key.
+[Release verification and build instructions](docs/deployment/releases.md)
+
+On Android, download the matching `zdesk-0.1.3-android.apk` from the same
+release and open it to install. A previous APK installed through ADB may use a
+development signing key. Use the matching development build to update that
+installation while keeping its saved pairing.
 
 ## Get connected
 
 1. On Linux, install and open **ZDesk Dashboard** from the application menu.
-2. Choose **Local network** or **Tailscale**, then **Start host**.
-   For Tailscale, add an account in the dashboard and enroll the phone in the same tailnet.
+2. Sign in to **Tailscale** in the dashboard and in Android settings. Use the
+   same tailnet on both devices, then select **Start host** on Linux.
+   For connections on the same network, you can choose **Local network** instead.
 3. Under **Pair a phone**, choose the permissions and show the QR.
 4. On Android, open ZDesk, tap **Add device → Scan QR**, and scan the dashboard.
 5. Open **Remote desktop**, **Terminal**, **Files**, or **System monitor**, depending on the permissions granted.
+
+If the phone cannot reach the host over Tailscale, check that the dashboard is
+running the host and both devices are on the same tailnet. Show a fresh QR
+after restarting the host.
 
 Use **Devices → Remove** on the dashboard to revoke a phone. If that phone has an
 active session, the host closes it. The owner approves capture through the
@@ -125,14 +161,13 @@ targets `x86_64-linux-android` and `aarch64-linux-android`.
 
 ```sh
 rustup target add x86_64-linux-android aarch64-linux-android
-scripts/build-android.sh
+ZDESK_BUILD_TSNET=1 scripts/build-android.sh
 adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Use `ZDESK_ANDROID_ABI=arm64-v8a scripts/build-android.sh` for a smaller build
+Add `ZDESK_ANDROID_ABI=arm64-v8a` to the build command for a smaller APK
 for most physical Android devices. Use `x86_64` for that architecture, or leave
-the variable unset to package both. Add `ZDESK_BUILD_TSNET=1` to include the
-embedded Tailscale provider. Enroll the phone from Android settings.
+the variable unset to package both. Enroll the phone from Android settings.
 
 To build a release APK, use `ZDESK_ANDROID_VARIANT=release`. The APK is written
 to `clients/android/app/build/outputs/apk/release/app-release-unsigned.apk`.
@@ -278,9 +313,12 @@ transport binary on Linux with `scripts/test-windows-wine.sh`.
 
 ## Internet connectivity
 
-Android exposes the connection choice on the device screen. Use native LAN
-on the same network, a configured Internet profile for direct and TURN
-connections, or Tailscale for devices enrolled in the same tailnet.
+1. **Tailscale** is the default for new setups. The Android app and Linux host
+   join the same tailnet using the embedded provider.
+2. **Native LAN** connects devices on the same local network.
+3. **Self-hosted VPS** uses a connection profile from your own ZDesk signaling
+   server. Choose it on Android under **Add device → Enter address and certificate
+   manually** and paste the profile.
 
 Outbound rendezvous supports direct connections and a Coturn fallback.
 `scripts/test-internet.sh direct` and `scripts/test-internet.sh relay` exercise
@@ -361,7 +399,7 @@ The Windows pipeline uses the GStreamer D3D11 sink and prefers the D3D11 H.264
 decoder. It can use the Libav decoder when hardware decoding is unavailable.
 Run the executable with the Qt and GStreamer runtime directories on its path.
 
-## Portable Linux package
+## Build a Linux archive
 
 Build on the Linux distribution you intend to run on. The archive includes
 the Rust host, Qt client and dashboard, signaling binary, headless launcher,
@@ -370,11 +408,10 @@ on the destination machine.
 
 ```sh
 cargo build --locked --workspace --release --lib --bins
-scripts/package-linux.sh
+ZDESK_PACKAGE_TSNET=1 scripts/package-linux.sh
 ```
 
 The script prints the archive path and writes a matching `.sha256` file.
-Set `ZDESK_PACKAGE_TSNET=1` to include the embedded Tailscale bridge.
 For a signed distribution, set `ZDESK_SIGNING_KEY` to a key in your GPG keyring
 before packaging. Verify the signed checksum with the expected signer’s
 public key before checking or extracting the archive.
@@ -385,13 +422,10 @@ sha256sum --check "$archive.sha256"
 ```
 
 Run these commands in the archive directory with `archive` set to its filename.
-Extract into an empty directory and start `bin/zdesk-desktop` or `bin/zdesk-host`.
-For desktop menu and user service integration, extract into `~/.local` after
-checking for existing files, keep `~/.local/bin` on PATH, and run
-`systemctl --user daemon-reload`. Open ZDesk Dashboard to start the host and
-show a pairing QR. For removal, stop the service if installed
-and remove the paths listed in the archive. Device certificates and settings
-are stored separately from the installed binaries.
+For desktop menu and user-service integration, follow [Install the Linux
+archive](#install-the-linux-archive). For removal, stop the service and remove
+the paths listed in the archive. Device certificates and settings are stored
+separately under the user's configuration directory.
 
 ## Cargo workspace
 

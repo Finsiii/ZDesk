@@ -48,9 +48,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class ConnectionPath(val id: Int, val label: String) {
-    Lan(1, "Native LAN"),
-    Rendezvous(4, "Existing Internet profile"),
     Tailscale(5, "Tailscale"),
+    Lan(1, "Native LAN"),
+    Rendezvous(4, "Self-hosted VPS"),
 }
 
 internal data class HostDevice(val name: String, val address: String, val certificate: String)

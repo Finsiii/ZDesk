@@ -240,16 +240,16 @@ private fun shellLabel(id: String): String = when (id) {
     else -> id.ifBlank { "Shell" }
 }
 
-private const val TERMINAL_BACKGROUND = 0xff11141a.toInt()
-private const val TERMINAL_FOREGROUND = 0xffe6edf3.toInt()
-private const val TERMINAL_MUTED = 0xff9ba8ba.toInt()
-private const val TERMINAL_CURSOR = 0xff89b9ff.toInt()
+private const val TERMINAL_BACKGROUND = 0xff111111.toInt()
+private const val TERMINAL_FOREGROUND = 0xffeeeeee.toInt()
+private const val TERMINAL_MUTED = 0xffababab.toInt()
+private const val TERMINAL_CURSOR = 0xfff5f5f5.toInt()
 
 internal object TerminalColors {
     val background = Color(TERMINAL_BACKGROUND)
-    val keys = Color(0xff20242f)
-    val edge = Color(0xff333a4a)
-    val selection = Color(0xffa8b8ff)
+    val keys = Color(0xff222222)
+    val edge = Color(0xff383838)
+    val selection = Color(0xfff5f5f5)
 }
 
 private data class TerminalRun(

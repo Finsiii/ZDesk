@@ -18,8 +18,8 @@ android {
         applicationId = "com.zerobits.zdesk"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
         ndk.abiFilters += targetAbi?.let(::setOf) ?: supportedAbis
         buildConfigField("boolean", "ZDESK_TSNET_INCLUDED", includeTsnet.get().toString())
     }

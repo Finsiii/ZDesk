@@ -34,9 +34,9 @@ DashboardController::DashboardController(QObject *parent)
     m_account = settings.value("account", "legacy").toString();
     if (!m_account.isEmpty() && !QFileInfo::exists(configFile()))
         m_account = "legacy";
-    m_transport = settings.value("transport", QFileInfo::exists(configFile()) ? "tailnet" : "lan").toString();
+    m_transport = settings.value("transport", "tailnet").toString();
     m_scope = settings.value("scope", "share").toString();
-    if (m_transport != "tailnet") m_transport = "lan";
+    if (m_transport != "lan") m_transport = "tailnet";
     if (m_scope != "system") m_scope = "share";
     m_poll.setInterval(statusIntervalMs);
     m_deadline.setSingleShot(true);

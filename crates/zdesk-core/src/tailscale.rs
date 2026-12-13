@@ -19,12 +19,13 @@ use tokio::{
     net::UnixStream,
     sync::{Mutex, mpsc},
     task::spawn_blocking,
-    time::sleep,
+    time::{sleep, timeout},
 };
 use webrtc_util::conn::Conn;
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 const DIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
+const PAIRING_ROUTE_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_TIMED_OUT: i32 = -2;
 const BRIDGE_STATE_BUSY: i32 = -3;
 const HOSTED_CONTROL_URL: &str = "https://controlplane.tailscale.com";
@@ -475,25 +476,36 @@ impl Node {
     }
 
     pub async fn connect(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
-        self.connect_with_attempts(remote, 2).await
+        self.connect_with_attempts(remote, 2, false).await
     }
 
     pub async fn connect_for_pairing(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
-        self.connect_with_attempts(remote, 3).await
+        self.connect_with_attempts(remote, 3, true).await
     }
 
     async fn connect_with_attempts(
         self: &Arc<Self>,
         remote: SocketAddr,
         attempts: usize,
+        recover_route: bool,
     ) -> Result<UnixStream> {
         peer_ipv4(remote.ip())?;
         ensure!(remote.port() != 0, "Enter a Tailscale signaling port");
         let remote = Arc::new(CString::new(remote.to_string())?);
+        let mut refreshed = false;
         for _ in 1..attempts {
             match self.connect_once(remote.clone(), self.api.dial).await {
                 Ok(socket) => return Ok(socket),
-                Err(error) if error.downcast_ref::<io::Error>().is_some() => {
+                Err(error) if error.is::<io::Error>() => {
+                    if recover_route
+                        && !refreshed
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+                    {
+                        refreshed = true;
+                        let _ = timeout(PAIRING_ROUTE_REFRESH_TIMEOUT, self.refresh_route()).await;
+                    }
                     sleep(DIAL_RETRY_DELAY).await;
                 }
                 Err(error) => return Err(error).context("Tailscale signaling connection failed"),

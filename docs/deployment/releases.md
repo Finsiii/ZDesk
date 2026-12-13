@@ -1,5 +1,22 @@
 # Preview releases
 
+## Verify a downloaded Linux archive
+
+Download the archive, its `.sha256` file, the `.sha256.asc` signature and
+`zdesk-preview-linux-public.asc` from the same release. Check the public key's
+fingerprint against the Linux signing fingerprint in the release notes, then
+run these commands in the download folder.
+
+```sh
+archive=zdesk-0.1.3-linux-x86_64-release.tar.gz
+gpg --show-keys --with-fingerprint zdesk-preview-linux-public.asc
+gpg --import zdesk-preview-linux-public.asc
+gpg --verify "$archive.sha256.asc" "$archive.sha256" &&
+  sha256sum --check "$archive.sha256"
+```
+
+## Build and publish
+
 The build workflow compiles and tests Linux and builds Android on GitHub's
 runners. A `v0.1.x` tag must match the Cargo and Android versions. CI uploads
 the Linux bundle and unsigned Android candidate as workflow artifacts.

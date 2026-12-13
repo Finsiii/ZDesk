@@ -134,7 +134,7 @@ internal fun PairFields(
                     setCertificate(text)
                     focus.clearFocus()
                 }
-            }) { Text("Paste certificate") }
+            }) { Text("Paste certificate or profile") }
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -163,6 +163,7 @@ internal fun ConnectionActions(
     val selection = selectedPath ?: when {
         imported -> ConnectionPath.Rendezvous
         tailnetEndpoint -> ConnectionPath.Tailscale
+        form && device.address.isBlank() && tailscale.included -> ConnectionPath.Tailscale
         else -> ConnectionPath.Lan
     }
     var menuOpen by remember { mutableStateOf(false) }
@@ -175,6 +176,7 @@ internal fun ConnectionActions(
             "Enter a Tailscale IPv4 address and port with the host’s public certificate."
         selection == ConnectionPath.Lan && tailnetEndpoint -> "Select Tailscale for this address."
         selection == ConnectionPath.Lan && imported -> "Native LAN uses the host’s public certificate."
+        selection == ConnectionPath.Rendezvous && !imported -> "Paste the connection profile from your self-hosted server."
         else -> null
     }
     val enabled = !tailscale.importing && problem == null && device.address.isNotBlank() && device.certificate.isNotBlank()
@@ -188,7 +190,7 @@ internal fun ConnectionActions(
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             for (path in ConnectionPath.entries) {
-                if (path == ConnectionPath.Rendezvous && !imported) continue
+                if (path == ConnectionPath.Rendezvous && !imported && !form) continue
                 if (path == ConnectionPath.Tailscale && !tailscale.included) continue
                 DropdownMenuItem(
                     text = { Text(path.label) },

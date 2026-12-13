@@ -10,21 +10,21 @@ ApplicationWindow {
     minimumWidth: 750
     minimumHeight: 620
     title: qsTr("ZDesk")
-    color: "#11131a"
+    color: "#101010"
 
     property int page: 0
-    readonly property color navigation: "#15171f"
-    readonly property color surface: "#181b24"
-    readonly property color raised: "#222837"
-    readonly property color edge: "#303746"
-    readonly property color outline: "#848da3"
-    readonly property color ink: "#f4f5fa"
-    readonly property color secondary: "#b3bacc"
-    readonly property color accent: "#b8c7ff"
-    readonly property color accentInk: "#14214b"
-    readonly property color selected: "#283659"
-    readonly property color selectedInk: "#dce4ff"
-    readonly property color attention: "#ffa8a6"
+    readonly property color navigation: "#151515"
+    readonly property color surface: "#1a1a1a"
+    readonly property color raised: "#252525"
+    readonly property color edge: "#353535"
+    readonly property color outline: "#909090"
+    readonly property color ink: "#f5f5f5"
+    readonly property color secondary: "#bdbdbd"
+    readonly property color accent: "#f5f5f5"
+    readonly property color accentInk: "#131313"
+    readonly property color selected: "#2e2e2e"
+    readonly property color selectedInk: "#ffffff"
+    readonly property color attention: "#ffffff"
     readonly property bool online: host.state === "online"
     readonly property bool offline: host.state === "offline"
     readonly property string transportLabel: host.transport === "tailnet" ? qsTr("Tailscale") : qsTr("Local network")
@@ -171,7 +171,7 @@ ApplicationWindow {
             id: caption
             text: action.text
             font: action.font
-            color: action.destructive ? (action.primary ? "#450d10" : window.attention)
+            color: action.destructive ? (action.primary ? "#161616" : window.attention)
                 : action.primary ? window.accentInk : window.accent
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
@@ -182,8 +182,8 @@ ApplicationWindow {
             radius: 8
             color: action.primary
                 ? (action.destructive ? window.attention
-                    : action.down ? "#94a5eb" : action.hovered ? "#bac7ff" : window.accent)
-                : (action.down ? "#343f58" : action.hovered ? window.raised : "transparent")
+                    : action.down ? "#cccccc" : action.hovered ? "#ffffff" : window.accent)
+                : (action.down ? "#393939" : action.hovered ? window.raised : "transparent")
             border.color: action.activeFocus ? (action.primary ? window.accentInk : window.accent) : "transparent"
             opacity: action.enabled ? 1 : 0.4
         }
@@ -491,9 +491,9 @@ ApplicationWindow {
                                     Choice {
                                         Layout.fillWidth: true
                                         enabled: window.offline
-                                        model: [qsTr("Local network"), qsTr("Tailscale")]
-                                        currentIndex: host.transport === "tailnet" ? 1 : 0
-                                        onActivated: index => host.setTransport(index === 1 ? "tailnet" : "lan")
+                                        model: [qsTr("Tailscale"), qsTr("Local network")]
+                                        currentIndex: host.transport === "tailnet" ? 0 : 1
+                                        onActivated: index => host.setTransport(index === 0 ? "tailnet" : "lan")
                                         Accessible.name: qsTr("Host connection")
                                     }
                                     Section { text: qsTr("Files access"); Layout.topMargin: 4 }

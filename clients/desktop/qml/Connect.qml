@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 Rectangle {
-    color: "#161d1c"
+    color: "#171717"
     implicitWidth: 740
     implicitHeight: 490
 
@@ -14,50 +14,50 @@ Rectangle {
 
         Label {
             text: qsTr("ZDesk")
-            color: "#e3ece9"
+            color: "#efefef"
             font.pixelSize: 32
             font.weight: Font.DemiBold
         }
 
         Label {
             text: qsTr("Connect to an authorized Linux host.")
-            color: "#adbFba"
+            color: "#bdbdbd"
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
             Layout.bottomMargin: 8
         }
 
-        Label { text: qsTr("Host or rendezvous address"); color: "#e3ece9" }
+        Label { text: qsTr("Host or rendezvous address"); color: "#efefef" }
         TextField {
             id: host
             Layout.fillWidth: true
             placeholderText: "192.168.1.10:47950"
             maximumLength: 100
-            color: "#e3ece9"
-            placeholderTextColor: "#91a9a2"
+            color: "#efefef"
+            placeholderTextColor: "#adadad"
             padding: 10
             background: Rectangle {
-                color: "#263330"
-                border.color: host.activeFocus ? "#88d9b7" : "#495b55"
+                color: "#252525"
+                border.color: host.activeFocus ? "#eeeeee" : "#555555"
                 radius: 4
             }
         }
 
-        Label { text: qsTr("Host certificate or connection profile"); color: "#e3ece9" }
+        Label { text: qsTr("Host certificate or connection profile"); color: "#efefef" }
         ScrollView {
             Layout.fillWidth: true
             Layout.preferredHeight: 88
             background: Rectangle {
-                color: "#263330"
-                border.color: certificate.activeFocus ? "#88d9b7" : "#495b55"
+                color: "#252525"
+                border.color: certificate.activeFocus ? "#eeeeee" : "#555555"
                 radius: 4
             }
             TextArea {
                 id: certificate
                 wrapMode: TextArea.WrapAnywhere
-                color: "#e3ece9"
+                color: "#efefef"
                 placeholderText: qsTr("Paste the details provided by the host owner")
-                placeholderTextColor: "#91a9a2"
+                placeholderTextColor: "#adadad"
                 selectByMouse: true
                 padding: 10
                 onTextChanged: if (length > 8192) remove(8192, length)
@@ -70,8 +70,8 @@ Rectangle {
                 text: qsTr("Connect")
                 enabled: host.text.trim().length > 0 && certificate.text.trim().length > 0
                 highlighted: true
-                palette.highlight: "#88d9b7"
-                palette.highlightedText: "#102c22"
+                palette.highlight: "#eeeeee"
+                palette.highlightedText: "#171717"
                 onClicked: zdesk.connectTo(host.text, certificate.text)
             }
             Button {
@@ -87,7 +87,7 @@ Rectangle {
 
         Label {
             text: zdesk.message
-            color: "#adbFba"
+            color: "#bdbdbd"
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
             visible: text.length > 0
