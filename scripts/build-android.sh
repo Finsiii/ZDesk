@@ -46,5 +46,8 @@ for entry in "x86_64-linux-android:x86_64:amd64" "aarch64-linux-android:arm64-v8
         install -D "$tsnet_library" "clients/android/app/build/tsnet/jniLibs/$abi/libzdesk_tsnet.so"
     fi
 done
+notices="clients/android/app/build/notices/assets/licenses"
+install -d "$notices"
+install -m 644 -t "$notices" LICENSE NOTICE THIRD_PARTY.md licenses/*.txt
 cd "$root/clients/android"
 "${ZDESK_GRADLE:-./gradlew}" --no-daemon "${gradle_properties[@]}" ":app:assemble${variant^}"

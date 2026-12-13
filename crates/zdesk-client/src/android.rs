@@ -462,6 +462,22 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_setStreamResolution(
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn Java_com_zerobits_zdesk_NativeCore_refreshStalledVideo(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    generation: jint,
+    rendered: jlong,
+) -> jboolean {
+    u8::from(
+        rendered >= 0
+            && session::get(handle).is_some_and(|session| {
+                session.refresh_stalled_video(generation as u32, rendered as u64)
+            }),
+    )
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn Java_com_zerobits_zdesk_NativeCore_input(
     _: JNIEnv<'_>,
     _: JClass<'_>,

@@ -1,3 +1,5 @@
+mod sensors;
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -11,7 +13,6 @@ use serde::Serialize;
 
 const MAX_CPU_DETAILS: usize = 64;
 const MAX_INTERFACES: usize = 8;
-const MAX_TEMPERATURES: usize = 6;
 const MAX_SYS_DEVICES: usize = 64;
 
 #[derive(Serialize)]
@@ -32,7 +33,8 @@ pub(super) struct Snapshot {
     storage: Option<Storage>,
     network: Vec<Network>,
     battery: Option<Battery>,
-    temperatures: Vec<Temperature>,
+    #[serde(flatten)]
+    sensors: sensors::Sensors,
     architecture: &'static str,
     kernel_release: Option<String>,
 }
@@ -233,63 +235,6 @@ fn battery() -> Option<Battery> {
         })
 }
 
-#[derive(Serialize)]
-struct Temperature {
-    label: String,
-    celsius: f64,
-}
-
-fn temperature(label: String, path: &Path) -> Option<Temperature> {
-    let value: i32 = read_field(path)?.parse().ok()?;
-    (-80_000..=200_000).contains(&value).then_some(Temperature {
-        label,
-        celsius: f64::from(value) / 1000.0,
-    })
-}
-
-fn temperatures() -> Vec<Temperature> {
-    let mut result = Vec::new();
-    let hwmon = fs::read_dir("/sys/class/hwmon").into_iter().flatten();
-    for device in hwmon.take(MAX_SYS_DEVICES).flatten() {
-        let base = device.path();
-        let Some(chip) = read_field(&base.join("name")) else {
-            continue;
-        };
-        for index in 1..=8 {
-            let label = read_field(&base.join(format!("temp{index}_label"))).map_or_else(
-                || format!("{chip} {index}"),
-                |label| format!("{chip} · {label}"),
-            );
-            if let Some(reading) = temperature(label, &base.join(format!("temp{index}_input"))) {
-                result.push(reading);
-                if result.len() == MAX_TEMPERATURES {
-                    return result;
-                }
-            }
-        }
-    }
-    if result.is_empty() {
-        result = fs::read_dir("/sys/class/thermal")
-            .into_iter()
-            .flatten()
-            .take(MAX_SYS_DEVICES)
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .as_encoded_bytes()
-                    .starts_with(b"thermal_zone")
-            })
-            .filter_map(|entry| {
-                let base = entry.path();
-                temperature(read_field(&base.join("type"))?, &base.join("temp"))
-            })
-            .take(MAX_TEMPERATURES)
-            .collect();
-    }
-    result
-}
-
 fn read_bounded(path: impl AsRef<Path>, limit: u64) -> Result<String> {
     let mut value = String::new();
     File::open(path)?
@@ -399,7 +344,7 @@ fn sample(now: Instant, last: Option<&Previous>) -> Result<Previous> {
             last.map(|last| (&last.network, now.duration_since(last.at))),
         ),
         battery: battery(),
-        temperatures: temperatures(),
+        sensors: sensors::Sensors::read_host(),
         architecture: std::env::consts::ARCH,
         kernel_release: read_field(Path::new("/proc/sys/kernel/osrelease")),
     };

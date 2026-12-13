@@ -21,10 +21,11 @@ use rustix::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::io::unix::AsyncFd;
 
 const MAX_INPUT: usize = 2048;
 const MAX_PENDING_INPUT: usize = 4096;
-const OUTPUT_PER_POLL: usize = 32 * 1024;
+const OUTPUT_PER_READ: usize = 32 * 1024;
 const MAX_VIEW_BYTES: usize = 6 * 1024;
 const MAX_ROWS: u64 = 80;
 const MAX_COLS: u64 = 180;
@@ -38,6 +39,52 @@ const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 pub(super) struct Terminal(Option<Pty>);
 
 impl Terminal {
+    pub(super) async fn read_ready(&mut self) -> Result<()> {
+        let Some(pty) = &mut self.0 else {
+            return std::future::pending().await;
+        };
+        if pty.output_closed {
+            return std::future::pending().await;
+        }
+        let mut ready = pty.master.readable_mut().await?;
+        if let Ok(result) = ready.try_io(|master| {
+            Self::read_output(
+                master.get_mut(),
+                &mut pty.parser,
+                &mut pty.revision,
+                &mut pty.output_closed,
+            )
+        }) {
+            result.context("Read terminal output")?;
+        }
+        Ok(())
+    }
+
+    fn read_output(
+        master: &mut File,
+        parser: &mut vt100::Parser,
+        revision: &mut u64,
+        closed: &mut bool,
+    ) -> io::Result<()> {
+        let mut bytes_read = 0;
+        let mut buffer = [0; 4096];
+        while bytes_read < OUTPUT_PER_READ {
+            match master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    parser.process(&buffer[..count]);
+                    *revision += 1;
+                    bytes_read += count;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        *closed = bytes_read < OUTPUT_PER_READ;
+        Ok(())
+    }
+
     pub(super) fn handle(&mut self, op: &str, request: &Value) -> Result<Value> {
         match op {
             "terminal_open" => {
@@ -202,10 +249,11 @@ impl Dimensions {
 }
 
 struct Pty {
-    master: File,
+    master: AsyncFd<File>,
     child: Child,
     parser: vt100::Parser,
     revision: u64,
+    output_closed: bool,
     input: Vec<u8>,
     shell: &'static str,
 }
@@ -225,6 +273,9 @@ impl Pty {
         let slave = File::from(ioctl_tiocgptpeer(&master, flags)?);
         tcsetwinsize(&slave, size.winsize())?;
         fcntl_setfl(&master, fcntl_getfl(&master)? | OFlags::NONBLOCK)?;
+        // This owns a nonblocking descriptor with exclusive reactor registration.
+        let master = unsafe { AsyncFd::register(File::from(master)) }
+            .context("Register the terminal descriptor")?;
 
         let mut command = Command::new(program);
         command
@@ -260,17 +311,18 @@ impl Pty {
         }
         let child = command.spawn().context("Start the terminal shell")?;
         Ok(Self {
-            master: master.into(),
+            master,
             child,
             parser: vt100::Parser::new(size.rows, size.cols, SCROLLBACK_ROWS),
             revision: 0,
+            output_closed: false,
             input: Vec::new(),
             shell,
         })
     }
 
     fn resize(&mut self, size: Dimensions) -> Result<()> {
-        tcsetwinsize(&self.master, size.winsize())?;
+        tcsetwinsize(self.master.get_ref(), size.winsize())?;
         self.parser.set_size(size.rows, size.cols);
         self.revision += 1;
         Ok(())
@@ -296,6 +348,9 @@ impl Pty {
     }
 
     fn update(&mut self, operation: &str) -> Result<()> {
+        if self.output_closed {
+            return Ok(());
+        }
         let written = self.flush_input()?;
         let read_window = match operation {
             "terminal_open" => Some(80_000_000),
@@ -304,36 +359,28 @@ impl Pty {
         };
         if let Some(tv_nsec) = read_window {
             let wait = Timespec { tv_sec: 0, tv_nsec };
-            let mut ready = [PollFd::new(&self.master, PollFlags::IN)];
+            let mut ready = [PollFd::new(self.master.get_ref(), PollFlags::IN)];
             match poll(&mut ready, Some(&wait)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(error) => return Err(error).context("Wait for terminal output"),
             }
         }
-        let mut bytes_read = 0;
-        let mut buffer = [0; 4096];
-        while bytes_read < OUTPUT_PER_POLL {
-            match self.master.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => {
-                    self.parser.process(&buffer[..count]);
-                    self.revision += 1;
-                    bytes_read += count;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(()),
-                Err(error) => return Err(error).context("Read terminal output"),
-            }
+        match Terminal::read_output(
+            self.master.get_mut(),
+            &mut self.parser,
+            &mut self.revision,
+            &mut self.output_closed,
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result.context("Read terminal output"),
         }
-        Ok(())
     }
 
     fn flush_input(&mut self) -> Result<usize> {
         if self.input.is_empty() {
             return Ok(0);
         }
-        match self.master.write(&self.input) {
+        match self.master.get_mut().write(&self.input) {
             Ok(written) => {
                 self.input.drain(..written);
                 Ok(written)
@@ -539,6 +586,35 @@ fn belongs_to_session(pid: Pid, session: Pid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_drains_a_large_redraw_without_client_polling() -> Result<()> {
+        if geteuid().is_root() {
+            return Ok(());
+        }
+        let mut terminal = Terminal::default();
+        terminal.handle("terminal_open", &json!({"rows":24,"cols":80,"shell":"sh"}))?;
+        terminal.handle(
+            "terminal_send",
+            &json!({"text":"yes redraw | head -c 262144; printf '\\nterminal%scomplete\\n' -; exit\n"}),
+        )?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while terminal.0.as_ref().is_some_and(|pty| !pty.output_closed) {
+                terminal.read_ready().await?;
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let report = terminal.handle("terminal_poll", &json!({}))?;
+        assert!(
+            report["view"]
+                .as_str()
+                .unwrap()
+                .contains("terminal-complete")
+        );
+        Ok(())
+    }
 
     #[test]
     fn terminal_poll_offers_a_default_shell_before_opening() -> Result<()> {

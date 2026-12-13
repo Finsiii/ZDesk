@@ -21,6 +21,8 @@ network or a self-hosted VPS with your own ZDesk signaling server.
 · [Pair a phone](#get-connected)
 · [Install the Linux archive](#install-the-linux-archive)
 · [Networking](#internet-connectivity)
+· [Compatibility](docs/compatibility/linux.md)
+· [Security](docs/security/review.md)
 · [Benchmarks](docs/benchmarks/linux-release-candidate.md)
 
 ---
@@ -31,7 +33,15 @@ network or a self-hosted VPS with your own ZDesk signaling server.
 | --- | --- |
 | Remote desktop | Native video and audio, remote controls, monitor selection, trackpad, and stream resolution up to 4K UHD on compatible hardware |
 | Terminal | Opens an interactive Linux PTY in Zsh, with Bash or POSIX `sh` as a fallback. Includes ANSI colors, the native Android keyboard, and scrollback. |
-| Files and system monitor | File browsing and transfers under the host's access policy, live resource metrics, and an on-demand process list |
+| Files and system monitor | File browsing and transfers under the host's access policy, live metrics, an on-demand process list, and CPU/GPU temperatures and fan RPM where the Linux driver exposes sensors |
+
+## Compatibility
+
+Arch Linux x86-64 is the native development and preview packaging target.
+Ubuntu 24.04 LTS and Debian 13 passed CLI workspace and software X11 desktop
+tests in containers using the Ubuntu-built CI archive. Fedora, openSUSE, and
+Linux Mint remain compatibility targets. See the tested compositor, GPU, and
+client combinations in the [compatibility matrix](docs/compatibility/linux.md).
 
 ## Install the Linux archive
 
@@ -445,3 +455,10 @@ separately under the user's configuration directory.
 | `zdesk-host-linux` | Linux daemon, capture, input, encoding, and workspace operations |
 | `zdesk-client` | Shared client lifecycle, native FFI, Android JNI, and CLI |
 | `zdesk-signaling` | Self-hosted rendezvous server |
+
+## License and credits
+
+ZDesk's source code uses the [Apache License 2.0](LICENSE). See
+[third-party credits](THIRD_PARTY.md) for Tailscale, Qt, GStreamer, OpenH264,
+Instrument Sans, and other components. Report security issues privately using
+the [security policy](SECURITY.md).

@@ -62,10 +62,11 @@ internal fun MetricsPage(sample: JSONObject?, processes: JSONObject?, readProces
                     }
                 }
             }
+            item("sensors") { SensorsSection(sample) }
             item("processes") { ProcessesSection(processes, readProcesses) }
             item("storage") { StorageSection(sample.optJSONObject("storage")) }
             item("network") { NetworkSection(sample) }
-            item("sensors") { SensorsSection(sample) }
+            item("power") { PowerSection(sample.optJSONObject("battery")) }
             item("system") { SystemSection(sample) }
         }
     }
@@ -202,9 +203,33 @@ private fun NetworkSection(sample: JSONObject) {
 
 @Composable
 private fun SensorsSection(sample: JSONObject) {
-    val battery = sample.optJSONObject("battery")
-    val temperatures = sample.objects("temperatures")
-    MetricsSection("Power and temperatures") {
+    val cpu = sample.optJSONObject("cpu_temperature")
+    val gpu = sample.optJSONObject("gpu_temperature")
+    val fans = sample.objects("fans")
+    val temperatures = sample.objects("temperatures").filter { sensor ->
+        val label = sensor.optString("label")
+        label != cpu?.optString("label") && label != gpu?.optString("label")
+    }
+    fun degrees(sensor: JSONObject?) = sensor?.number("celsius")?.let { "${decimal(it, 1)} °C" }
+    MetricsSection("Temperatures and fans") {
+        MetricRow("CPU temperature", degrees(cpu) ?: "Unavailable")
+        MetricRow("GPU temperature", degrees(gpu) ?: "Unavailable")
+        if (fans.isEmpty()) MetricRow("Fan speed", "Unavailable")
+        fans.forEach { fan ->
+            fan.count("rpm")?.let { rpm -> MetricRow("Fan · ${fan.optString("label")}", "$rpm RPM") }
+        }
+        if (temperatures.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            temperatures.forEach { sensor ->
+                degrees(sensor)?.let { MetricRow(sensor.optString("label"), it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PowerSection(battery: JSONObject?) {
+    MetricsSection("Power") {
         val charge = battery?.number("percent")
         if (charge != null) {
             MetricLevel(
@@ -214,16 +239,6 @@ private fun SensorsSection(sample: JSONObject) {
             )
         } else {
             MetricRow("Battery", "Unavailable")
-        }
-        if (temperatures.isEmpty()) {
-            MetricRow("Temperature sensors", "Unavailable")
-        } else {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            temperatures.forEach { sensor ->
-                sensor.number("celsius")?.let { value ->
-                    MetricRow(sensor.optString("label"), "${decimal(value, 1)} °C")
-                }
-            }
         }
     }
 }

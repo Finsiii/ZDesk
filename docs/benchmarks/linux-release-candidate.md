@@ -65,3 +65,21 @@ baseline. The reconstructed terminal region matched the original pixels.
 Its RGB mean absolute error fell from 1.586 to zero. The test does not
 model changing terminal content, WebRTC signaling overhead, or transport
 loss. It runs outside the live encoder and clients.
+
+## Terminal under sustained redraw
+
+Two runs each on the same Arch Linux host used a loopback WebRTC workspace,
+a 30×80 PTY, and 1,400 synthetic redraws of 22 colored rows. The client waited
+1.2 seconds before polling, then polled every 40 ms until the shell printed a
+completion marker. Standard shell and input behavior is covered by
+`scripts/test-workspace.sh cli`.
+
+| Host behavior | Time to completion | Polls | Terminal reply bytes |
+| --- | ---: | ---: | ---: |
+| Drain PTY output on each workspace request | 4.38–4.41 s | 73 | 217,496–217,503 |
+| Drain PTY output when the descriptor becomes readable | 1.20–1.21 s | 1 | 789 |
+
+The updated run completed before the first poll returned, so 1.2 seconds is
+the sampling floor. The measurement represents sustained text redraw over a
+local connection. Performance of Codex and other CLI processes also depends
+on their own workloads and network access.

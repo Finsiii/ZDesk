@@ -27,6 +27,7 @@ internal object NativeCore {
     @JvmStatic external fun openDesktop(identity: String, address: String, pinned: String, provider: Int, height: Int): Long
     @JvmStatic external fun setStreamResolution(handle: Long, height: Int): Boolean
     @JvmStatic external fun playoutDelay(handle: Long, captureUs: Long): Int
+    @JvmStatic external fun refreshStalledVideo(handle: Long, generation: Int, rendered: Long): Boolean
     @JvmStatic external fun close(handle: Long)
     @JvmStatic external fun openWindow(surface: Surface, width: Int, height: Int): Long
     @JvmStatic external fun closeWindow(handle: Long)

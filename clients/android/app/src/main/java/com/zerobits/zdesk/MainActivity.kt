@@ -380,9 +380,13 @@ class MainActivity : ComponentActivity() {
                                     disconnect(next.message.ifEmpty { "Session ended" }, recovery)
                                     break
                                 }
-                                if (!workspaceMode && next.frames > 240 && rendered == 0L) {
-                                    handleVideoFailure("The Android decoder did not render video")
-                                    break
+                                if (!workspaceMode && next.state == "connected") {
+                                    if (NativeCore.refreshStalledVideo(session, next.generation, rendered)) {
+                                        if (BuildConfig.DEBUG) Log.i("ZDesk", "Refreshing stalled video at ${next.height}p")
+                                    } else if (next.frames > 240 && rendered == 0L) {
+                                        handleVideoFailure("The Android decoder did not render video")
+                                        break
+                                    }
                                 }
                                 delay(250)
                             }

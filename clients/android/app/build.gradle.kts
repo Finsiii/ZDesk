@@ -36,6 +36,7 @@ android {
 
     sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("rust/jniLibs"))
     sourceSets.getByName("main").res.srcDir(rootProject.file("../../assets/brand"))
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("notices/assets"))
     if (includeTsnet.get()) {
         sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("tsnet/jniLibs"))
     }

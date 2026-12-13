@@ -124,6 +124,10 @@ pub(super) async fn serve(
                 Ok(request) => request,
                 Err(error) => break Err(error),
             },
+            result = state.terminal.read_ready() => match result {
+                Ok(()) => continue,
+                Err(error) => break Err(error),
+            },
         };
         if request_window.elapsed() >= Duration::from_secs(1) {
             request_window = Instant::now();

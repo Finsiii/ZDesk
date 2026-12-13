@@ -36,6 +36,10 @@ const CAPTURE_TIME_FLAG: u64 = 1 << 61;
 const CAPTURE_TIME_MAX: u64 = (1 << 38) - 1;
 const PLAYOUT_BUFFER: Duration = Duration::from_millis(100);
 const MAX_PLAYOUT_DELAY: Duration = Duration::from_millis(160);
+#[cfg(any(target_os = "android", test))]
+const VIDEO_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "android", test))]
+const VIDEO_REFRESH_COOLDOWN: Duration = Duration::from_secs(45);
 pub(crate) const AUDIO_LENGTH_MASK: i64 = (1 << 11) - 1;
 
 #[derive(Serialize)]
@@ -73,6 +77,8 @@ pub(crate) struct Session {
     stop: watch::Sender<bool>,
     #[cfg(any(target_os = "android", test))]
     stream_height: watch::Sender<u16>,
+    #[cfg(any(target_os = "android", test))]
+    video_recovery: Mutex<VideoRecovery>,
     received: AtomicU64,
     dropped: AtomicU64,
     bytes: AtomicU64,
@@ -211,6 +217,8 @@ pub(crate) fn open_requested(
         stop,
         #[cfg(any(target_os = "android", test))]
         stream_height,
+        #[cfg(any(target_os = "android", test))]
+        video_recovery: Mutex::default(),
         received: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
@@ -310,6 +318,38 @@ pub(crate) fn open_requested(
 }
 
 impl Session {
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn refresh_stalled_video(&self, generation: u32, rendered: u64) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let State::Connected {
+            generation: active,
+            host_stats,
+            ..
+        } = &*state
+        else {
+            return false;
+        };
+        if generation != *active {
+            return false;
+        }
+        let host_frames = host_stats.borrow().as_ref().map_or(0, |stats| stats.frames);
+        if !self.video_recovery.lock().is_ok_and(|mut recovery| {
+            recovery.observe(VideoSample {
+                generation,
+                host_frames,
+                received: self.received.load(Ordering::Relaxed),
+                rendered,
+                at: Instant::now(),
+            })
+        }) {
+            return false;
+        }
+        self.stream_height.send_modify(|_| {});
+        true
+    }
+
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn set_stream_height(&self, height: u16) -> bool {
         if height != 0 && VideoFormat::at_height(height, 30).is_none() {
@@ -608,6 +648,67 @@ fn pack_media_time(rtp_us: u64, capture_us: Option<u64>, shift: u32) -> u64 {
     })
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy)]
+struct VideoSample {
+    generation: u32,
+    host_frames: u64,
+    received: u64,
+    rendered: u64,
+    at: Instant,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct VideoRecovery {
+    sample: Option<VideoSample>,
+    bad_windows: u8,
+    last_refresh: Option<Instant>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl VideoRecovery {
+    fn observe(&mut self, sample: VideoSample) -> bool {
+        let Some(previous) = self
+            .sample
+            .filter(|previous| previous.generation == sample.generation)
+        else {
+            self.sample = Some(sample);
+            self.bad_windows = 0;
+            return false;
+        };
+        if sample.at.duration_since(previous.at) < VIDEO_SAMPLE_INTERVAL {
+            return false;
+        }
+        self.sample = Some(sample);
+        let offered =
+            sample
+                .received
+                .saturating_sub(previous.received)
+                .max(if previous.host_frames == 0 {
+                    0
+                } else {
+                    sample.host_frames.saturating_sub(previous.host_frames)
+                });
+        let rendered = sample.rendered.saturating_sub(previous.rendered);
+        if offered < 16 || rendered.saturating_mul(3) > offered {
+            self.bad_windows = 0;
+            return false;
+        }
+        self.bad_windows = self.bad_windows.saturating_add(1);
+        if self.bad_windows < 2
+            || self
+                .last_refresh
+                .is_some_and(|last| sample.at.duration_since(last) < VIDEO_REFRESH_COOLDOWN)
+        {
+            return false;
+        }
+        self.bad_windows = 0;
+        self.last_refresh = Some(sample.at);
+        true
+    }
+}
+
 #[derive(Default)]
 struct Playout {
     anchor: Option<(u64, Instant)>,
@@ -638,6 +739,30 @@ mod tests {
         rtc::HostSession,
         signaling::{SignalingServer, Trust},
     };
+
+    #[test]
+    fn video_recovery_ignores_idle_and_limits_refreshes_across_generations() {
+        let mut recovery = VideoRecovery::default();
+        let now = Instant::now();
+        let mut sample = |generation, seconds, host_frames, received, rendered| {
+            recovery.observe(VideoSample {
+                generation,
+                at: now + Duration::from_secs(seconds),
+                host_frames,
+                received,
+                rendered,
+            })
+        };
+        assert!(!sample(1, 0, 0, 0, 0));
+        assert!(!sample(1, 2, 4, 4, 4));
+        assert!(!sample(1, 4, 8, 8, 8));
+        assert!(!sample(1, 6, 68, 23, 13));
+        assert!(sample(1, 8, 128, 30, 18));
+        assert!(!sample(2, 12, 40, 40, 15));
+        assert!(!sample(2, 14, 100, 100, 18));
+        assert!(!sample(2, 16, 160, 160, 21));
+        assert!(sample(2, 54, 1_300, 1_300, 50));
+    }
 
     #[test]
     fn playout_pairs_capture_times_and_bounds_scheduling() {
@@ -717,6 +842,23 @@ mod tests {
             );
             let (resized, _) = tokio::try_join!(accept(), wait_generation(3))?;
             assert_eq!(resized.format.height, 720);
+            let session = get(handle).context("client session disappeared")?;
+            *session.video_recovery.lock().unwrap() = VideoRecovery {
+                sample: Some(VideoSample {
+                    generation: 3,
+                    host_frames: 0,
+                    received: 0,
+                    rendered: 0,
+                    at: Instant::now() - VIDEO_SAMPLE_INTERVAL,
+                }),
+                bad_windows: 1,
+                last_refresh: None,
+            };
+            session.received.store(40, Ordering::Relaxed);
+            assert!(!session.refresh_stalled_video(2, 0));
+            assert!(session.refresh_stalled_video(3, 0));
+            let (refreshed, _) = tokio::try_join!(accept(), wait_generation(4))?;
+            assert_eq!(refreshed.format, resized.format);
             Ok::<_, anyhow::Error>(())
         };
         let outcome = tokio::time::timeout(Duration::from_secs(10), result).await;
@@ -753,6 +895,7 @@ mod tests {
             input: InputQueue::default(),
             stop,
             stream_height: watch::channel(0).0,
+            video_recovery: Mutex::default(),
             received: Default::default(),
             dropped: Default::default(),
             bytes: Default::default(),

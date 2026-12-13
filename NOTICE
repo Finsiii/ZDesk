@@ -1,0 +1,10 @@
+ZDesk
+Copyright 2026 ZDesk contributors
+
+ZDesk uses the embedded tsnet library from Tailscale Inc and contributors.
+The Android debug build uses OpenH264 from Cisco Systems and contributors
+for its Waydroid software decoder. The desktop and Android interfaces use
+the Instrument Sans font by the Instrument Sans Project Authors.
+
+Third-party copyright and license texts are included under licenses/ in
+the distribution. Additional dependency credits are in THIRD_PARTY.md.

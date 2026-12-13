@@ -152,8 +152,8 @@ fn workspace_upload_validates_integrity_and_never_overwrites() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn workspace_terminal_only_accepts_installed_shell_profiles() -> Result<()> {
+#[tokio::test]
+async fn workspace_terminal_only_accepts_installed_shell_profiles() -> Result<()> {
     if rustix::process::geteuid().is_root() {
         return Ok(());
     }
@@ -176,8 +176,8 @@ fn workspace_terminal_only_accepts_installed_shell_profiles() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<()> {
+#[tokio::test]
+async fn workspace_terminal_handles_dimensions_unicode_and_control_input() -> Result<()> {
     if rustix::process::geteuid().is_root() {
         return Ok(());
     }
@@ -248,8 +248,8 @@ fn wait_for_prompt(terminal: &mut terminal::Terminal, step: &str) -> Result<()> 
     }
 }
 
-#[test]
-fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
+#[tokio::test]
+async fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
     use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
     if rustix::process::geteuid().is_root() {
@@ -303,8 +303,8 @@ fn workspace_terminal_close_stops_its_background_jobs() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn workspace_terminal_closes_before_the_interactive_prompt() -> Result<()> {
+#[tokio::test]
+async fn workspace_terminal_closes_before_the_interactive_prompt() -> Result<()> {
     if rustix::process::geteuid().is_root() {
         return Ok(());
     }
