@@ -18,8 +18,8 @@ android {
         applicationId = "com.zerobits.zdesk"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         ndk.abiFilters += targetAbi?.let(::setOf) ?: supportedAbis
         buildConfigField("boolean", "ZDESK_TSNET_INCLUDED", includeTsnet.get().toString())
     }
@@ -29,12 +29,21 @@ android {
         buildConfig = true
     }
 
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("rust/jniLibs"))
+    sourceSets.getByName("debug").jniLibs.srcDir(layout.buildDirectory.dir("rust/debug/jniLibs"))
+    sourceSets.getByName("release").jniLibs.srcDir(layout.buildDirectory.dir("rust/release/jniLibs"))
     sourceSets.getByName("main").res.srcDir(rootProject.file("../../assets/brand"))
     sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("notices/assets"))
     if (includeTsnet.get()) {

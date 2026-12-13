@@ -45,7 +45,7 @@ client combinations in the [compatibility matrix](docs/compatibility/linux.md).
 
 ## Install the Linux archive
 
-Download `zdesk-0.1.3-linux-x86_64-release.tar.gz` and its matching `.sha256`
+Download `zdesk-0.1.4-linux-x86_64-release.tar.gz` and its matching `.sha256`
 file from [GitHub Releases](https://github.com/Finsiii/ZDesk/releases).
 The preview bundle is built on Arch Linux for x86-64. It uses the installed
 Qt 6 and GStreamer runtime. Wayland capture also needs PipeWire and the
@@ -56,7 +56,7 @@ before extracting the archive. Run these commands from the download folder.
 
 ```sh
 cd ~/Downloads
-archive=zdesk-0.1.3-linux-x86_64-release.tar.gz
+archive=zdesk-0.1.4-linux-x86_64-release.tar.gz
 sha256sum --check "$archive.sha256" &&
   mkdir -p "$HOME/.local" &&
   tar -xzf "$archive" -C "$HOME/.local" &&
@@ -69,10 +69,11 @@ runs under your Linux user account.
 The release also provides a signed checksum and the preview public key.
 [Release verification and build instructions](docs/deployment/releases.md)
 
-On Android, download the matching `zdesk-0.1.3-android.apk` from the same
-release and open it to install. A previous APK installed through ADB may use a
-development signing key. Use the matching development build to update that
-installation while keeping its saved pairing.
+On Android, download `zdesk-0.1.4-android-arm64-v8a.apk` for most physical
+phones, or `zdesk-0.1.4-android-x86_64.apk` for an x86-64 Android device. Both
+are signed release builds with embedded Tailscale. A previous APK installed
+through ADB may use a development signing key. Use the matching development
+build to update that installation while keeping its saved pairing.
 
 ## Get connected
 
@@ -185,7 +186,8 @@ Add `ZDESK_ANDROID_ABI=arm64-v8a` to the build command for a smaller APK
 for most physical Android devices. Use `x86_64` for that architecture, or leave
 the variable unset to package both. Enroll the phone from Android settings.
 
-To build a release APK, use `ZDESK_ANDROID_VARIANT=release`. The APK is written
+To build an optimized release APK, set `ZDESK_ANDROID_VARIANT=release` and the
+target `ZDESK_ANDROID_ABI`. The APK is written
 to `clients/android/app/build/outputs/apk/release/app-release-unsigned.apk`.
 Sign it with the Android release key using the SDK's [apksigner](https://developer.android.com/tools/apksigner).
 

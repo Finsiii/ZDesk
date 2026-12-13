@@ -9,9 +9,11 @@ toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 : "${CARGO_BUILD_JOBS:=3}"
 export CARGO_BUILD_JOBS
 gradle_properties=()
+native_features=()
 variant="${ZDESK_ANDROID_VARIANT:-debug}"
 case "$variant" in
-    debug|release) ;;
+    debug) native_features+=(--features waydroid-software) ;;
+    release) ;;
     *) printf 'ZDESK_ANDROID_VARIANT must be debug or release\n' >&2; exit 2 ;;
 esac
 target_abi="${ZDESK_ANDROID_ABI:-}"
@@ -33,11 +35,13 @@ for entry in "x86_64-linux-android:x86_64:amd64" "aarch64-linux-android:arm64-v8
     cc_target="${target//-/_}"
     env "CARGO_TARGET_${cargo_target}_LINKER=$compiler" "CC_${cc_target}=$compiler" \
         "CXX_${cc_target}=$toolchain/${target}26-clang++" "AR_${cc_target}=$toolchain/llvm-ar" \
-        cargo build --locked -p zdesk-client --lib --target "$target" --release --features waydroid-software
+        cargo build --locked -p zdesk-client --lib --target "$target" --release "${native_features[@]}"
+    jni_dir="clients/android/app/build/rust/$variant/jniLibs/$abi"
     install -D "target/$target/release/libzdesk_client.so" \
-        "clients/android/app/build/rust/jniLibs/$abi/libzdesk_client.so"
-    install -D "$toolchain/../sysroot/usr/lib/$target/libc++_shared.so" \
-        "clients/android/app/build/rust/jniLibs/$abi/libc++_shared.so"
+        "$jni_dir/libzdesk_client.so"
+    if [[ "$variant" == debug ]]; then
+        install -D "$toolchain/../sysroot/usr/lib/$target/libc++_shared.so" "$jni_dir/libc++_shared.so"
+    fi
     if [[ "${ZDESK_BUILD_TSNET:-0}" == 1 ]]; then
         tsnet_library="$root/target/tsnet/android/$abi/libzdesk_tsnet.so"
         GOOS=android GOARCH="$go_arch" CC="$compiler" \
