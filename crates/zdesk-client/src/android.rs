@@ -166,20 +166,14 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_redeemPairing(
         session::runtime()?.block_on(async {
             use anyhow::Context;
 
-            let deadline = if link.is_tailnet() { 45 } else { 20 };
+            let deadline = if link.is_tailnet() { 60 } else { 20 };
             tokio::time::timeout(Duration::from_secs(deadline), async {
                 if link.is_tailnet() {
-                    let node =
-                        zdesk_core::tailscale::Node::start(config_path(identity_path)).await?;
-                    let socket = node.connect_for_pairing(link.address).await.map_err(|error| {
-                        if crate::connection::is_transient(&error) {
-                            anyhow::anyhow!(
-                                "Couldn’t reach the host over Tailscale. Check that ZDesk Dashboard is running and both devices are signed into the same tailnet."
-                            )
-                        } else {
-                            error
-                        }
-                    })?;
+                    let (node, socket) = zdesk_core::tailscale::Node::open_pairing(
+                        config_path(identity_path),
+                        link.address,
+                    )
+                    .await?;
                     pairing::redeem(&link, &identity, socket).await?;
                     // Keep the enrolled node available while Android saves the device and opens its desktop.
                     tokio::spawn(async move {

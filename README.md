@@ -30,7 +30,7 @@ network or a self-hosted VPS with your own ZDesk signaling server.
 | Mode | What it provides |
 | --- | --- |
 | Remote desktop | Native video and audio, remote controls, monitor selection, trackpad, and stream resolution up to 4K UHD on compatible hardware |
-| Terminal | Interactive Linux PTY with ANSI colors, available shell profiles, native Android keyboard, and scrollback |
+| Terminal | Opens an interactive Linux PTY in Zsh, with Bash or POSIX `sh` as a fallback. Includes ANSI colors, the native Android keyboard, and scrollback. |
 | Files and system monitor | File browsing and transfers under the host's access policy, live resource metrics, and an on-demand process list |
 
 ## Install the Linux archive

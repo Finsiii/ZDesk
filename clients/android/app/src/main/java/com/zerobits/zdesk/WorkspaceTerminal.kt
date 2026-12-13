@@ -17,7 +17,6 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,14 +53,13 @@ import org.json.JSONObject
 @Composable
 internal fun WorkspaceTerminal(
     active: Boolean,
-    profiles: List<String>,
-    defaultShell: String,
+    opening: Boolean,
     shell: String,
     view: String,
     screen: JSONObject?,
     historyRows: Int,
     typing: Boolean,
-    open: (String) -> Unit,
+    open: () -> Unit,
     close: () -> Unit,
     resize: (IntSize) -> Unit,
     scroll: (Int) -> Unit,
@@ -69,8 +67,7 @@ internal fun WorkspaceTerminal(
     type: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var selected by remember(defaultShell) { mutableStateOf("default") }
-    var pickShell by remember { mutableStateOf(false) }
+    var optionsOpen by remember(active) { mutableStateOf(false) }
     var control by remember(active) { mutableStateOf(false) }
     var alt by remember(active) { mutableStateOf(false) }
     var extraKeys by remember(active) { mutableStateOf(false) }
@@ -95,34 +92,6 @@ internal fun WorkspaceTerminal(
     }
 
     Column(modifier.background(TerminalColors.background)) {
-        if (!active) Row(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                .background(MaterialTheme.colorScheme.surface).padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-                Box {
-                    TextButton(onClick = { pickShell = true }, enabled = profiles.isNotEmpty()) {
-                        Text(when {
-                            selected != "default" -> shellLabel(selected)
-                            defaultShell.isBlank() -> "Host default"
-                            else -> "Host default · ${shellLabel(defaultShell)}"
-                        })
-                    }
-                    DropdownMenu(expanded = pickShell, onDismissRequest = { pickShell = false }) {
-                        DropdownMenuItem(text = { Text("Host default") }, onClick = {
-                            selected = "default"
-                            pickShell = false
-                        })
-                        for (profile in profiles) DropdownMenuItem(text = { Text(shellLabel(profile)) }, onClick = {
-                            selected = profile
-                            pickShell = false
-                        })
-                    }
-                }
-                Button(onClick = { open(selected) }) { Text("Open terminal") }
-        }
-
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -130,13 +99,19 @@ internal fun WorkspaceTerminal(
                 onRelease = { it.closeKeyboard() },
                 update = { it.update(active, view, frame, ::input) },
             )
-            if (!active && view.isBlank()) {
+            if (opening) {
                 Text(
-                    "Select a shell to start",
+                    "Opening terminal…",
                     Modifier.align(Alignment.Center).padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color(TERMINAL_MUTED),
                 )
+            }
+        }
+
+        if (!active && !opening) {
+            Button(onClick = open, modifier = Modifier.align(Alignment.CenterHorizontally).padding(12.dp)) {
+                Text("New terminal")
             }
         }
 
@@ -149,7 +124,7 @@ internal fun WorkspaceTerminal(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        shellLabel(shell.ifBlank { defaultShell }),
+                        shellLabel(shell),
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(TERMINAL_MUTED),
@@ -159,10 +134,10 @@ internal fun WorkspaceTerminal(
                         terminal?.openKeyboard()
                     }
                     Box {
-                        SessionIconButton(SessionGlyph.More, "Terminal options", Color(TERMINAL_FOREGROUND)) { pickShell = true }
-                        DropdownMenu(expanded = pickShell, onDismissRequest = { pickShell = false }) {
+                        SessionIconButton(SessionGlyph.More, "Terminal options", Color(TERMINAL_FOREGROUND)) { optionsOpen = true }
+                        DropdownMenu(expanded = optionsOpen, onDismissRequest = { optionsOpen = false }) {
                             DropdownMenuItem(text = { Text("Close terminal") }, onClick = {
-                                pickShell = false
+                                optionsOpen = false
                                 close()
                             })
                         }
@@ -233,7 +208,6 @@ private val terminalExtraKeys = listOf(
 )
 
 private fun shellLabel(id: String): String = when (id) {
-    "fish" -> "Fish"
     "zsh" -> "Zsh"
     "bash" -> "Bash"
     "sh" -> "POSIX sh"

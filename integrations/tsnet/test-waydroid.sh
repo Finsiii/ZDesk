@@ -289,7 +289,10 @@ if [[ "$pair_qr" == 1 ]]; then
     grep -Fq 'demo.txt' "$fixture/view.xml"
     ! grep -Fq 'text="Upload"' "$fixture/view.xml"
     tap_ui text Terminal
-    tap_ui text 'Open terminal'
+    for _ in {1..8}; do
+        read_ui
+        if grep -Fq 'content-desc="Show keyboard"' "$fixture/view.xml"; then break; fi
+    done
     tap_ui content-desc 'Show keyboard'
     read_ui
     "${adb[@]}" shell dumpsys input_method | grep -F 'actionLabel=Enter' >/dev/null

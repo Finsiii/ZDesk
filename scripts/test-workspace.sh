@@ -425,9 +425,7 @@ PY
         exercise_picker_transfer
     fi
     tap_label Terminal
-    dump_ui
-    tap_label 'Open terminal'
-    dump_ui
+    wait_for_view 'Show keyboard'
     tap_label 'Show keyboard'
     "${adb[@]}" shell "input text 'echo%sZDESK-WORKSPACE\$((80+1))'"
     "${adb[@]}" shell input keyevent KEYCODE_ENTER

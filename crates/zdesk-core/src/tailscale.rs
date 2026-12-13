@@ -476,44 +476,50 @@ impl Node {
     }
 
     pub async fn connect(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
-        self.connect_with_attempts(remote, 2, false).await
+        match self.connect_tailnet_once(remote, false).await {
+            Err(error) if error.is::<io::Error>() => {
+                sleep(DIAL_RETRY_DELAY).await;
+                self.connect_tailnet_once(remote, false).await
+            }
+            result => result,
+        }
     }
 
-    pub async fn connect_for_pairing(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {
-        self.connect_with_attempts(remote, 3, true).await
-    }
-
-    async fn connect_with_attempts(
-        self: &Arc<Self>,
+    pub async fn open_pairing(
+        config_path: PathBuf,
         remote: SocketAddr,
-        attempts: usize,
-        recover_route: bool,
-    ) -> Result<UnixStream> {
-        peer_ipv4(remote.ip())?;
-        ensure!(remote.port() != 0, "Enter a Tailscale signaling port");
-        let remote = Arc::new(CString::new(remote.to_string())?);
-        let mut refreshed = false;
-        for _ in 1..attempts {
-            match self.connect_once(remote.clone(), self.api.dial).await {
-                Ok(socket) => return Ok(socket),
-                Err(error) if error.is::<io::Error>() => {
-                    if recover_route
-                        && !refreshed
-                        && error
-                            .downcast_ref::<io::Error>()
-                            .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
-                    {
-                        refreshed = true;
-                        let _ = timeout(PAIRING_ROUTE_REFRESH_TIMEOUT, self.refresh_route()).await;
-                    }
-                    sleep(DIAL_RETRY_DELAY).await;
-                }
-                Err(error) => return Err(error).context("Tailscale signaling connection failed"),
+    ) -> Result<(Arc<Self>, UnixStream)> {
+        fn dial_unavailable(error: &anyhow::Error) -> bool {
+            error.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::NotConnected
+                )
+            })
+        }
+
+        let node = Self::start(config_path.clone()).await?;
+        for fast in [false, true] {
+            match node.connect_tailnet_once(remote, fast).await {
+                Ok(socket) => return Ok((node, socket)),
+                Err(error) if dial_unavailable(&error) => (),
+                Err(error) => return Err(error),
+            }
+            if !fast {
+                let _ = timeout(PAIRING_ROUTE_REFRESH_TIMEOUT, node.refresh_route()).await;
             }
         }
-        self.connect_once(remote, self.api.dial)
-            .await
-            .context("Tailscale signaling connection failed")
+
+        // Release the state lock before reopening it. Other sessions can keep their node alive.
+        spawn_blocking(move || drop(node)).await?;
+        let node = Self::start(config_path).await?;
+        match node.connect_tailnet_once(remote, false).await {
+            Ok(socket) => Ok((node, socket)),
+            Err(error) if dial_unavailable(&error) => anyhow::bail!(
+                "The phone couldn’t reach the ZDesk host through Tailscale. Check that the host is running and both devices are on the same tailnet."
+            ),
+            Err(error) => Err(error),
+        }
     }
 
     async fn connect_once(

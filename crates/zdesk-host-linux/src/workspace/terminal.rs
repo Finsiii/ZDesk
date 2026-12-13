@@ -31,7 +31,7 @@ const MAX_COLS: u64 = 180;
 const MAX_STYLED_RUNS: usize = 320;
 const MAX_STYLED_RESPONSE: usize = 15 * 1024;
 const SCROLLBACK_ROWS: usize = 400;
-const SHELLS: [&str; 4] = ["fish", "zsh", "bash", "sh"];
+const SHELLS: [&str; 3] = ["zsh", "bash", "sh"];
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 #[derive(Default)]
@@ -63,7 +63,7 @@ impl Terminal {
         }
         let Some(pty) = &mut self.0 else {
             let profiles = ShellProfiles::detect();
-            let default_shell = profiles.default;
+            let default_shell = profiles.default();
             let available: Vec<_> = profiles.programs.iter().map(|(name, _)| *name).collect();
             return Ok(json!({
                 "view":"", "active":false, "truncated":false,
@@ -101,7 +101,6 @@ impl Terminal {
 }
 
 struct ShellProfiles {
-    default: &'static str,
     programs: Vec<(&'static str, PathBuf)>,
 }
 
@@ -132,19 +131,17 @@ impl ShellProfiles {
                 programs.push((name, program));
             }
         }
-        let default = preference
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|preferred| programs.iter().find(|(name, _)| preferred == *name))
-            .or_else(|| programs.iter().find(|(name, _)| *name == "sh"))
-            .or(programs.first())
-            .map_or("sh", |(name, _)| *name);
-        Self { default, programs }
+        Self { programs }
+    }
+
+    fn default(&self) -> Option<&'static str> {
+        self.programs.first().map(|(name, _)| *name)
     }
 
     fn select(&self, requested: &str) -> Result<(&'static str, &Path)> {
         let name = if requested == "default" {
-            self.default
+            self.default()
+                .context("No supported shell is installed on the host")?
         } else {
             requested
         };
@@ -553,6 +550,27 @@ mod tests {
                 .unwrap()
                 .contains(&reply["default_shell"])
         );
+        assert!(
+            !reply["profiles"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("fish"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_terminal_falls_back_to_the_first_installed_shell() -> Result<()> {
+        for installed in [&SHELLS[..], &SHELLS[1..], &SHELLS[2..]] {
+            let profiles = ShellProfiles {
+                programs: installed
+                    .iter()
+                    .map(|name| (*name, Path::new("/bin").join(name)))
+                    .collect(),
+            };
+            assert_eq!(profiles.select("default")?.0, installed[0]);
+            assert!(profiles.select("fish").is_err());
+        }
         Ok(())
     }
 }

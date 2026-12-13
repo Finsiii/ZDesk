@@ -665,8 +665,7 @@ private fun fileSize(bytes: Long): String = when {
 private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: Modifier) {
     WorkspaceTerminal(
         active = workspace.terminalActive,
-        profiles = workspace.terminalProfiles,
-        defaultShell = workspace.defaultShell,
+        opening = workspace.terminalOpening,
         shell = workspace.terminalShell,
         view = workspace.terminalView,
         screen = workspace.terminalScreen,
@@ -690,7 +689,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
     private var sampledAt = 0L
     private var processesRequested = false
     private var appliedSize = IntSize.Zero
-    private var terminalProfilesLoaded = false
+    private var terminalOpenRequested = true
     private var terminalCloseRequested = false
     private val terminalInput = StringBuilder()
     private var terminalActivityAt = 0L
@@ -730,19 +729,17 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         private set
     var terminalActive by mutableStateOf(false)
         private set
+    var terminalOpening by mutableStateOf(true)
+        private set
     var terminalView by mutableStateOf("")
         private set
     var terminalScreen by mutableStateOf<JSONObject?>(null)
         private set
     var terminalHistory by mutableStateOf(0)
         private set
-    var terminalProfiles by mutableStateOf(emptyList<String>())
-        private set
     var terminalShell by mutableStateOf("")
         private set
-    var defaultShell by mutableStateOf("")
-        private set
-    var terminalSize = IntSize(80, 24)
+    private var terminalSize = IntSize.Zero
     var error by mutableStateOf("")
     val transferring get() = transfer != null
     var transferProgress by mutableStateOf(0f)
@@ -807,10 +804,12 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         }
     }
 
-    fun openTerminal(shell: String) {
-        requestedHistory = 0
-        terminalRevision = null
-        if (request("terminal_open", dimensions().put("shell", shell))) appliedSize = terminalSize
+    fun openTerminal() {
+        if (terminalActive || terminalOpening) return
+        terminalOpenRequested = true
+        terminalOpening = true
+        error = ""
+        wake.trySend(Unit)
     }
 
     fun closeTerminal() {
@@ -834,8 +833,9 @@ private class WorkspaceState(private val handle: Long, private val generation: I
 
     fun typeTerminal(text: String) {
         if (!terminalActive || terminalCloseRequested || text.isEmpty()) return
-        if (terminalInput.length + text.length > 4096 ||
-            terminalInput.toString().encodeToByteArray().size + text.encodeToByteArray().size > 4096
+        val queuedUnits = terminalInput.length + text.length
+        if (queuedUnits > 4096 || (queuedUnits > 4096 / 3 &&
+                terminalInput.toString().encodeToByteArray().size + text.encodeToByteArray().size > 4096)
         ) {
             error = "The terminal is still receiving your input. Try again in a moment."
             return
@@ -975,7 +975,14 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                 terminalCloseRequested = false
                 request("terminal_close")
             }
-            !terminalActive -> if (!terminalProfilesLoaded) request("terminal_poll")
+            !terminalActive -> {
+                if (!terminalOpenRequested || terminalSize == IntSize.Zero) return
+                terminalOpenRequested = false
+                requestedHistory = 0
+                terminalRevision = null
+                terminalOpening = request("terminal_open", dimensions())
+                if (terminalOpening) appliedSize = terminalSize
+            }
             terminalInput.isNotEmpty() -> flushTerminalInput()
             requestedHistory != terminalHistory -> pollTerminal()
             terminalSize != appliedSize -> {
@@ -995,6 +1002,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
 
     private fun reply(request: Pending, data: JSONObject, copyClipboard: (String) -> Unit) {
         val op = request.op
+        if (op == "terminal_open") terminalOpening = false
         if (op == "processes") {
             processes = data
             return
@@ -1015,9 +1023,8 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                 return
             }
             error = data.optString("error", "Workspace request failed.")
-            if (op == "terminal_poll" || op == "terminal_resize") {
+            if (op.startsWith("terminal_") && error == "Open the terminal first") {
                 terminalActive = false
-                terminalProfilesLoaded = true
                 terminalScreen = null
                 terminalInput.clear()
             }
@@ -1045,12 +1052,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                 path = request.path
             }
             op.startsWith("terminal_") -> {
-                terminalProfilesLoaded = true
                 if (data.optBoolean("unchanged")) return
-                data.optJSONArray("profiles")?.let { profiles ->
-                    terminalProfiles = List(profiles.length()) { profiles.optString(it) }.filter { it.isNotBlank() }
-                    defaultShell = data.optString("default_shell")
-                }
                 val active = op != "terminal_close" && data.optBoolean("active")
                 val history = data.optInt("scrollback")
                 val revision = if (data.has("revision")) data.optLong("revision") else null
@@ -1065,7 +1067,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                     terminalView = data.optString("view")
                     terminalScreen = data.optJSONObject("screen")
                 }
-                terminalShell = data.optString("shell", defaultShell)
+                terminalShell = data.optString("shell")
                 if (!terminalActive) terminalInput.clear()
             }
             op == "clipboard_read" -> {
