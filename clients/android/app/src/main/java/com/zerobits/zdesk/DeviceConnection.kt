@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -214,7 +215,7 @@ internal fun ConnectionActions(
         onClick = { connect(null, selection) }, enabled = enabled, shape = MaterialTheme.shapes.large,
         modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
     ) {
-        DeviceIcon(DeviceGlyph.Play, Modifier.size(20.dp))
+        DeviceIcon(DeviceGlyph.Play, Modifier.size(20.dp), color = LocalContentColor.current)
         Text("Connect", Modifier.padding(start = 10.dp), style = MaterialTheme.typography.titleMedium)
     }
     if (form) {
