@@ -9,6 +9,9 @@
 Reach your Linux desktop, shell, files, and system metrics from a native client.
 Pair Android with a QR code and choose exactly what that device can access.
 
+**Embedded Tailscale is the default connection.** Use Native LAN on the same
+network or a self-hosted VPS with your own ZDesk signaling server.
+
 [![Release 0.1.x preview](https://img.shields.io/badge/release-0.1.x_preview-white?style=flat-square)](https://github.com/Finsiii/ZDesk/releases)
 [![Rust](https://img.shields.io/badge/core-Rust-1b1b1b?logo=rust&style=flat-square)](#cargo-workspace)
 [![Linux host](https://img.shields.io/badge/host-Linux-1b1b1b?logo=linux&style=flat-square)](#install-from-source)
@@ -29,7 +32,6 @@ Pair Android with a QR code and choose exactly what that device can access.
 | Remote desktop | Native video and audio, remote controls, monitor selection, trackpad, and stream resolution up to 4K UHD on compatible hardware |
 | Terminal | Interactive Linux PTY with ANSI colors, available shell profiles, native Android keyboard, and scrollback |
 | Files and system monitor | File browsing and transfers under the host's access policy, live resource metrics, and an on-demand process list |
-| Connectivity | Embedded Tailscale as the default, native LAN for local connections, and self-hosted VPS with direct or TURN routing |
 
 ## Install the Linux archive
 
@@ -65,12 +67,16 @@ installation while keeping its saved pairing.
 ## Get connected
 
 1. On Linux, install and open **ZDesk Dashboard** from the application menu.
-2. Sign in to **Tailscale** in the dashboard and in Android settings. Use the
-   same tailnet on both devices, then select **Start host** on Linux.
-   For connections on the same network, you can choose **Local network** instead.
-3. Under **Pair a phone**, choose the permissions and show the QR.
-4. On Android, open ZDesk, tap **Add device → Scan QR**, and scan the dashboard.
+2. Sign in to **Tailscale** in the dashboard. On Android, open ZDesk and use
+   **Settings → Sign in to Tailscale** to join the same tailnet. Tailscale is
+   built into both apps.
+3. In the dashboard, select **Start host**. Under **Pair a phone**, choose the
+   permissions and select **Show pairing QR**.
+4. On Android, tap **Add device → Scan QR** and scan the dashboard.
 5. Open **Remote desktop**, **Terminal**, **Files**, or **System monitor**, depending on the permissions granted.
+
+For local connections or your own signaling server, see
+[Native LAN and self-hosted VPS setup](#internet-connectivity).
 
 If the phone cannot reach the host over Tailscale, check that the dashboard is
 running the host and both devices are on the same tailnet. Show a fresh QR
@@ -315,7 +321,8 @@ transport binary on Linux with `scripts/test-windows-wine.sh`.
 
 1. **Tailscale** is the default for new setups. The Android app and Linux host
    join the same tailnet using the embedded provider.
-2. **Native LAN** connects devices on the same local network.
+2. **Native LAN** connects devices on the same network. Select **Local network**
+   in ZDesk Dashboard before starting the host, then pair the phone by QR.
 3. **Self-hosted VPS** uses a connection profile from your own ZDesk signaling
    server. Choose it on Android under **Add device → Enter address and certificate
    manually** and paste the profile.
