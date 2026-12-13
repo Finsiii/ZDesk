@@ -82,12 +82,12 @@ async fn main() -> Result<()> {
             let tailnet = start_tailnet(tailscale_config).await?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let mut session = if let Some(node) = &tailnet {
-                let (stream, overlay) = node.open_session(address).await?;
-                WorkspaceSession::connect_overlay(
-                    stream,
+                WorkspaceSession::connect_tailnet(
+                    node,
+                    address,
                     &identity,
                     decode_certificate(&profile)?,
-                    overlay,
+                    false,
                 )
                 .await?
             } else {

@@ -14,6 +14,7 @@ internal data class ConnectionDetails(
     val connectMs: Long = 0,
     val rttUs: Long = 0,
     val workspaceReplyMs: Long = 0,
+    val workspaceTransport: String = "",
     val connectionType: String = "",
     val provider: String = "",
     val tailscalePath: String = "",
@@ -57,6 +58,11 @@ internal data class ConnectionDetails(
         if (rttUs > 0) appendLine("Round-trip time · ${decimal(rttUs / 1000.0)} ms")
         if (!videoExpected) {
             appendLine("Workspace · No video")
+            when (workspaceTransport) {
+                "tls_stream" -> appendLine("Workspace transport · TLS over Tailscale")
+                "webrtc" -> appendLine("Workspace transport · WebRTC")
+            }
+            if (workspaceReplyMs > 0) appendLine("Workspace response · $workspaceReplyMs ms")
         } else if (width > 0 && height > 0) {
             appendLine()
             appendLine("Session")
@@ -122,6 +128,7 @@ internal data class ConnectionDetails(
                 connectMs = json.optLong("connect_ms"),
                 rttUs = json.optLong("rtt_us"),
                 workspaceReplyMs = json.optLong("workspace_reply_ms"),
+                workspaceTransport = json.optString("workspace_transport"),
                 connectionType = json.optString("connection_type"),
                 provider = json.optString("provider"),
                 tailscalePath = json.optString("tailscale_path"),

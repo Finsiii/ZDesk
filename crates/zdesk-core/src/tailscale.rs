@@ -553,6 +553,15 @@ impl Node {
         remote: SocketAddr,
         fast: bool,
     ) -> Result<(UnixStream, crate::rtc::OverlayTransport)> {
+        let stream = self.connect_tailnet_once(remote, fast).await?;
+        self.session_transport(remote, stream).await
+    }
+
+    pub(crate) async fn connect_tailnet_once(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        fast: bool,
+    ) -> Result<UnixStream> {
         peer_ipv4(remote.ip())?;
         ensure!(remote.port() != 0, "Enter a Tailscale signaling port");
         let dial = if fast {
@@ -560,11 +569,9 @@ impl Node {
         } else {
             self.api.dial
         };
-        let stream = self
-            .connect_once(Arc::new(CString::new(remote.to_string())?), dial)
+        self.connect_once(Arc::new(CString::new(remote.to_string())?), dial)
             .await
-            .context("Tailscale signaling connection failed")?;
-        self.session_transport(remote, stream).await
+            .context("Tailscale signaling connection failed")
     }
 
     async fn session_transport(

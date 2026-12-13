@@ -116,8 +116,8 @@ if [[ -z "${ZDESK_ROUTE_TEST:-}" ]]; then
     desktop=(--controller "$fixture/client.cert" --x11-display "$DISPLAY"
         --width "$fixture_width" --height "$fixture_height" --encoder software)
 fi
-RUST_LOG=zdesk_host=debug target/debug/zdesk-host serve --tailscale-config "$fixture/host/tailscale.json" \
-    --identity "$fixture/host.key" --metrics "$fixture/client.cert" "${desktop[@]}" \
+HOME="$fixture" RUST_LOG=zdesk_host=debug target/debug/zdesk-host serve --tailscale-config "$fixture/host/tailscale.json" \
+    --identity "$fixture/host.key" --metrics "$fixture/client.cert" --terminal "$fixture/client.cert" "${desktop[@]}" \
     >"$fixture/host.log" 2>&1 &
 fixture_host=$!
 address=
@@ -134,6 +134,17 @@ check_metrics() {
     timeout 40 target/debug/zdesk-client workspace "${client[@]}" --request '{"op":"metrics"}' \
         | python3 -c 'import json,sys; report=json.load(sys.stdin); assert report["ok"] and report["memory_total_kib"] > 0'
 }
+check_terminal() {
+    local polls=()
+    for _ in {1..20}; do polls+=(--request '{"op":"terminal_poll"}'); done
+    timeout 40 target/debug/zdesk-client workspace "${client[@]}" \
+        --request '{"op":"terminal_open","rows":24,"cols":80,"shell":"sh"}' \
+        --request '{"op":"terminal_send","text":"echo ZDESK-PTY-$((30+2))\n"}' \
+        "${polls[@]}" \
+        | python3 -c 'import json,sys; replies=[json.loads(s) for s in sys.stdin]; assert len(replies)==22 and all(r["ok"] for r in replies); assert any("ZDESK-PTY-32" in r["view"] for r in replies), "missing terminal output"'
+}
+check_terminal
+grep -q 'Zero Video session opened path=Tailscale transport="tls_stream"' "$fixture/host.log"
 if [[ -n "${ZDESK_ROUTE_TEST:-}" ]]; then
     check_metrics
     for cycle in 1 2; do

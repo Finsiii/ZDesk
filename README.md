@@ -1,7 +1,35 @@
-# <img src="assets/com.zerobits.zdesk.svg" width="36" height="36" alt=""> ZDesk
+<p align="center">
+  <img src="assets/brand/drawable-nodpi/zdesk_icon.png" width="224" height="224" alt="ZDesk logo">
+</p>
 
-**Your Linux. Anywhere.** Native remote desktop and workspace for Linux hosts.
-ZDesk is a ZeroBits project in the **0.1.x preview** series.
+# ZDesk
+
+**Your Linux. Anywhere.**
+
+Reach your Linux desktop, shell, files, and system metrics from a native client.
+Pair Android with a QR code and choose exactly what that device can access.
+
+[![Release 0.1.x preview](https://img.shields.io/badge/release-0.1.x_preview-white?style=flat-square)](https://github.com/Finsiii/ZDesk/releases)
+[![Rust](https://img.shields.io/badge/core-Rust-1b1b1b?logo=rust&style=flat-square)](#cargo-workspace)
+[![Linux host](https://img.shields.io/badge/host-Linux-1b1b1b?logo=linux&style=flat-square)](#install-from-source)
+[![Android client](https://img.shields.io/badge/client-Android-1b1b1b?logo=android&style=flat-square)](#android)
+
+[Download](https://github.com/Finsiii/ZDesk/releases)
+· [Pair a phone](#get-connected)
+· [Installation](#portable-linux-package)
+· [Networking](#internet-connectivity)
+· [Benchmarks](docs/benchmarks/linux-release-candidate.md)
+
+---
+
+## Remote desktop and Zero Video workspace
+
+| Mode | What it provides |
+| --- | --- |
+| Remote desktop | Native video and audio, remote controls, monitor selection, trackpad, and stream resolution up to 4K UHD on compatible hardware |
+| Terminal | Interactive Linux PTY with ANSI colors, available shell profiles, native Android keyboard, and scrollback |
+| Files and system monitor | File browsing and transfers under the host's access policy, live resource metrics, and an on-demand process list |
+| Connectivity | Native LAN, self-hosted rendezvous with direct or TURN routing, and optional embedded Tailscale |
 
 ## Get connected
 
@@ -16,24 +44,16 @@ Use **Devices → Remove** on the dashboard to revoke a phone. If that phone has
 active session, the host closes it. The owner approves capture through the
 Linux desktop portal where required.
 
-[Release downloads](https://github.com/Finsiii/ZDesk/releases)
-· [Release process](docs/deployment/releases.md)
-· [Linux packages](#portable-linux-package)
-· [Android builds](#android)
-· [Benchmarks](docs/benchmarks/linux-release-candidate.md)
-
-| Mode | What it provides |
-| --- | --- |
-| Remote desktop | Native video, audio, remote input, monitor selection, trackpad, and resolution up to 4K UHD where supported |
-| Zero Video workspace | PTY terminal, files, clipboard, resource metrics, and an on-demand process snapshot under host-granted permissions |
-| Connectivity | Native LAN, self-hosted rendezvous with direct or TURN routing, or optional embedded Tailscale |
-
 The physical Android flow has been used over Tailscale across separate Wi-Fi
 networks. Native direct and forced TURN were verified in isolated NAT tests.
 Native Windows validation and additional Linux compositor coverage are still in progress.
 
 The process snapshot shows the host account's processes ordered by resident memory.
 It includes the process name, PID, and memory usage.
+
+Current hosts carry Terminal, Files, and System Monitor over a mutually
+authenticated TLS stream inside Tailscale. Connection Doctor shows the
+workspace transport and measured request response time.
 
 ## Install from source
 
@@ -345,7 +365,7 @@ Run the executable with the Qt and GStreamer runtime directories on its path.
 
 Build on the Linux distribution you intend to run on. The archive includes
 the Rust host, Qt client and dashboard, signaling binary, headless launcher,
-desktop entries, and systemd user units. Install compatible Qt, Qt SVG, GStreamer and runtime plugins
+desktop entries, and systemd user units. Install compatible Qt, GStreamer and runtime plugins
 on the destination machine.
 
 ```sh

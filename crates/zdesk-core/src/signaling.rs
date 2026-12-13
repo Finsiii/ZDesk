@@ -20,6 +20,7 @@ use zdesk_security::SERVER_NAME;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const ALPN: &[u8] = b"zdesk-lan/1";
 pub(crate) const WORKSPACE_ALPN: &[u8] = b"zdesk-workspace/1";
+pub(crate) const WORKSPACE_STREAM_ALPN: &[u8] = b"zdesk-workspace-stream/1";
 
 #[derive(Clone)]
 pub struct Trust {
@@ -41,6 +42,7 @@ pub enum SessionGrant {
 
 pub struct SignalingServer {
     acceptor: TlsAcceptor,
+    overlay_acceptor: TlsAcceptor,
     peers: Vec<Trust>,
     workspace: Vec<WorkspaceTrust>,
     audio: Vec<CertificateDer<'static>>,
@@ -148,8 +150,19 @@ impl SignalingServer {
             config.alpn_protocols.push(WORKSPACE_ALPN.to_vec());
         }
         config.send_tls13_tickets = 0;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let overlay_acceptor = if workspace.is_empty() {
+            acceptor.clone()
+        } else {
+            let mut config = (**acceptor.config()).clone();
+            config
+                .alpn_protocols
+                .insert(0, WORKSPACE_STREAM_ALPN.to_vec());
+            TlsAcceptor::from(Arc::new(config))
+        };
         Ok(Self {
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+            acceptor,
+            overlay_acceptor,
             peers,
             workspace,
             audio: Vec::new(),
@@ -188,13 +201,33 @@ impl SignalingServer {
         &self,
         stream: S,
     ) -> Result<(server::TlsStream<S>, SessionGrant)> {
-        let tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await??;
+        self.accept_with(stream, &self.acceptor).await
+    }
+
+    pub async fn accept_overlay<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+    ) -> Result<(server::TlsStream<S>, SessionGrant)> {
+        self.accept_with(stream, &self.overlay_acceptor).await
+    }
+
+    async fn accept_with<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        acceptor: &TlsAcceptor,
+    ) -> Result<(server::TlsStream<S>, SessionGrant)> {
+        let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await??;
         let grant = self.session_grant(&tls)?;
         Ok((tls, grant))
     }
 
-    pub(crate) fn config(&self) -> Arc<ServerConfig> {
-        self.acceptor.config().clone()
+    pub(crate) fn config(&self, overlay: bool) -> Arc<ServerConfig> {
+        let acceptor = if overlay {
+            &self.overlay_acceptor
+        } else {
+            &self.acceptor
+        };
+        acceptor.config().clone()
     }
 
     pub fn session_grant<S>(&self, tls: &server::TlsStream<S>) -> Result<SessionGrant> {
@@ -213,7 +246,7 @@ impl SignalingServer {
                     audio: self.audio.iter().any(|certificate| certificate == leaf),
                 })
                 .context("unapproved desktop device certificate")?,
-            Some(WORKSPACE_ALPN) => self
+            Some(WORKSPACE_ALPN | WORKSPACE_STREAM_ALPN) => self
                 .workspace
                 .iter()
                 .find(|peer| &peer.certificate == leaf)

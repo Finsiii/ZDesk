@@ -2962,6 +2962,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]
@@ -3915,7 +3916,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3933,12 +3934,13 @@ dependencies = [
 
 [[package]]
 name = "zdesk-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64",
  "bytes",
+ "futures-util",
  "libc",
  "ring",
  "rustls",
@@ -3947,6 +3949,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "webrtc",
  "webrtc-util",
@@ -3956,7 +3959,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-host-linux"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3987,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -3997,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-security"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -4011,11 +4014,11 @@ dependencies = [
 
 [[package]]
 name = "zdesk-session"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "zdesk-signaling"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",

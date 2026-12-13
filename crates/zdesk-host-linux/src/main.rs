@@ -174,7 +174,7 @@ fn main() -> Result<()> {
         use std::os::unix::process::CommandExt;
 
         tracing::info!("restarting the embedded Tailscale host transport");
-        return Err(std::process::Command::new(std::env::current_exe()?)
+        return Err(std::process::Command::new("/proc/self/exe")
             .args(std::env::args_os().skip(1))
             .env(RECOVERED_HOST_ENV, "1")
             .exec())

@@ -19,13 +19,13 @@ use webrtc::{
 
 use super::{
     CandidatePolicy, ClientProfile, ConnectionType, IceOptions, OverlayTransport, Peer,
-    PeerTransport, RTC_TIMEOUT, lease::Lease, private_address,
+    PeerTransport, RTC_TIMEOUT, lease::Lease, private_address, workspace_stream::WorkspaceStream,
 };
 use crate::{
     identity::{Identity, decode_certificate},
     protocol::{self, Offer, REVISION},
     rendezvous::{self, Tunnel},
-    signaling::{self, HANDSHAKE_TIMEOUT, WORKSPACE_ALPN},
+    signaling::{self, HANDSHAKE_TIMEOUT, WORKSPACE_ALPN, WORKSPACE_STREAM_ALPN},
 };
 
 pub const MAX_WORKSPACE_RECORD_BYTES: usize = 16 * 1024;
@@ -60,17 +60,105 @@ struct WorkspaceAnswer {
 }
 
 pub struct WorkspaceSession {
+    transport: Transport,
+    pub access: WorkspaceAccess,
+    pub connection_type: ConnectionType,
+}
+
+enum Transport {
+    WebRtc(Box<WebRtcWorkspace>),
+    Stream(WorkspaceStream),
+}
+
+struct WebRtcWorkspace {
     peer: Peer,
     channel: Arc<RTCDataChannel>,
     inbound: Inbound,
     lease_ended: watch::Receiver<bool>,
     end_lease: oneshot::Sender<()>,
     lease_worker: JoinHandle<Result<()>>,
-    pub access: WorkspaceAccess,
-    pub connection_type: ConnectionType,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StreamGrant {
+    revision: u16,
+    access: WorkspaceAccess,
 }
 
 impl WorkspaceSession {
+    pub fn uses_tailnet_stream<S>(tls: &TlsStream<S>) -> bool {
+        tls.get_ref().1.alpn_protocol() == Some(WORKSPACE_STREAM_ALPN)
+    }
+
+    pub async fn accept_tailnet_stream(
+        mut tls: TlsStream<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+        access: WorkspaceAccess,
+    ) -> Result<Self> {
+        ensure!(
+            Self::uses_tailnet_stream(&tls),
+            "workspace stream protocol required"
+        );
+        ensure!(access.has_any(), "no workspace capabilities granted");
+        let grant = StreamGrant {
+            revision: REVISION,
+            access,
+        };
+        timeout(HANDSHAKE_TIMEOUT, protocol::write(&mut tls, &grant)).await??;
+        Ok(Self::tailnet_stream(tls, access))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub async fn connect_tailnet(
+        node: &Arc<crate::tailscale::Node>,
+        address: SocketAddr,
+        identity: &Identity,
+        pinned: CertificateDer<'static>,
+        fast: bool,
+    ) -> Result<Self> {
+        let stream = node.connect_tailnet_once(address, fast).await?;
+        let handshake = signaling::connect_with_protocol(
+            stream,
+            identity,
+            pinned.clone(),
+            WORKSPACE_STREAM_ALPN,
+        )
+        .await;
+        let mut tls = match handshake {
+            Ok(tls) => tls,
+            Err(error) if legacy_overlay(&error) => {
+                let (stream, overlay) = node.open_session_once(address, fast).await?;
+                return Self::connect_overlay(stream, identity, pinned, overlay).await;
+            }
+            Err(error) => return Err(error),
+        };
+        let grant: StreamGrant = timeout(HANDSHAKE_TIMEOUT, protocol::read(&mut tls)).await??;
+        ensure!(
+            grant.revision == REVISION,
+            "unsupported workspace stream revision"
+        );
+        ensure!(grant.access.has_any(), "no workspace capabilities granted");
+        Ok(Self::tailnet_stream(tls, grant.access))
+    }
+
+    fn tailnet_stream(
+        tls: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        access: WorkspaceAccess,
+    ) -> Self {
+        Self {
+            transport: Transport::Stream(WorkspaceStream::new(tls)),
+            access,
+            connection_type: ConnectionType::Tailscale,
+        }
+    }
+
+    pub fn transport_name(&self) -> &'static str {
+        match self.transport {
+            Transport::WebRtc(_) => "webrtc",
+            Transport::Stream(_) => "tls_stream",
+        }
+    }
+
     pub async fn accept(tls: TlsStream<TcpStream>, access: WorkspaceAccess) -> Result<Self> {
         let tcp = tls.get_ref().0;
         let local = tcp.local_addr()?.ip();
@@ -292,12 +380,14 @@ impl WorkspaceSession {
             result
         });
         Ok(Self {
-            peer,
-            channel,
-            inbound,
-            lease_ended,
-            end_lease,
-            lease_worker,
+            transport: Transport::WebRtc(Box::new(WebRtcWorkspace {
+                peer,
+                channel,
+                inbound,
+                lease_ended,
+                end_lease,
+                lease_worker,
+            })),
             access,
             connection_type,
         })
@@ -305,6 +395,52 @@ impl WorkspaceSession {
 
     pub async fn send(&self, record: &[u8]) -> Result<()> {
         ensure!(valid_size(record), "invalid workspace record size");
+        match &self.transport {
+            Transport::WebRtc(peer) => peer.send(record).await,
+            Transport::Stream(stream) => stream.send(record).await,
+        }
+    }
+
+    pub async fn receive(&mut self) -> Result<Bytes> {
+        match &mut self.transport {
+            Transport::WebRtc(peer) => peer.receive().await,
+            Transport::Stream(stream) => stream.receive().await,
+        }
+    }
+
+    pub fn lease_status(&self) -> watch::Receiver<bool> {
+        match &self.transport {
+            Transport::WebRtc(peer) => peer.lease_ended.clone(),
+            Transport::Stream(stream) => stream.ended.clone(),
+        }
+    }
+
+    pub async fn close(self) -> Result<()> {
+        match self.transport {
+            Transport::WebRtc(peer) => peer.close().await,
+            Transport::Stream(stream) => stream.close().await,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn legacy_overlay(error: &anyhow::Error) -> bool {
+    // Older pairing listeners close the socket upon receiving an unrecognized ALPN.
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        error.kind() == std::io::ErrorKind::UnexpectedEof
+            || matches!(
+                error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::NoApplicationProtocol
+                ))
+            )
+    })
+}
+
+impl WebRtcWorkspace {
+    async fn send(&self, record: &[u8]) -> Result<()> {
         ensure!(
             !*self.lease_ended.borrow()
                 && !*self.inbound.closed.borrow()
@@ -324,7 +460,7 @@ impl WorkspaceSession {
         .context("workspace send stalled")?
     }
 
-    pub async fn receive(&mut self) -> Result<Bytes> {
+    async fn receive(&mut self) -> Result<Bytes> {
         tokio::select! {
             biased;
             _ = self.lease_ended.wait_for(|value| *value) => anyhow::bail!("workspace signaling lease closed"),
@@ -334,11 +470,7 @@ impl WorkspaceSession {
         }
     }
 
-    pub fn lease_status(&self) -> watch::Receiver<bool> {
-        self.lease_ended.clone()
-    }
-
-    pub async fn close(self) -> Result<()> {
+    async fn close(self) -> Result<()> {
         let _ = self.end_lease.send(());
         let (lease, peer) = tokio::join!(self.lease_worker, timeout(IO_TIMEOUT, self.peer.close()));
         lease??;
@@ -451,6 +583,91 @@ fn ensure_data_only(description: &RTCSessionDescription) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signaling::{SessionGrant, SignalingServer, WorkspaceTrust};
+
+    #[tokio::test]
+    async fn overlay_stream_uses_pinned_tls_and_preserves_record_boundaries() -> Result<()> {
+        let host = Identity::generate()?;
+        let client = Identity::generate()?;
+        let access = WorkspaceAccess {
+            terminal: true,
+            ..Default::default()
+        };
+        let server = SignalingServer::with_workspace(
+            &host,
+            vec![],
+            vec![WorkspaceTrust {
+                certificate: decode_certificate(&client.public())?,
+                access,
+            }],
+        )?;
+        let (left, right) = tokio::io::duplex(257);
+        let accept = async {
+            let (tls, grant) = server.accept_overlay(left).await?;
+            assert_eq!(grant, SessionGrant::Workspace { access });
+            WorkspaceSession::accept_tailnet_stream(tls, access).await
+        };
+        let connect = async {
+            let mut tls = signaling::connect_with_protocol(
+                right,
+                &client,
+                decode_certificate(&host.public())?,
+                WORKSPACE_STREAM_ALPN,
+            )
+            .await?;
+            let grant: StreamGrant = protocol::read(&mut tls).await?;
+            assert_eq!(grant.revision, REVISION);
+            assert_eq!(grant.access, access);
+            Ok(WorkspaceSession::tailnet_stream(tls, grant.access))
+        };
+        let (mut host, mut client) = tokio::try_join!(accept, connect)?;
+        let payload = vec![42; MAX_WORKSPACE_RECORD_BYTES];
+        assert!(
+            client
+                .send(&[0; MAX_WORKSPACE_RECORD_BYTES + 1])
+                .await
+                .is_err()
+        );
+        client.send(b"poll").await?;
+        client.send(&payload).await?;
+        assert_eq!(host.receive().await?.as_ref(), b"poll");
+        assert_eq!(host.receive().await?.as_ref(), payload);
+        host.send(b"response").await?;
+        assert_eq!(client.receive().await?.as_ref(), b"response");
+        client.close().await?;
+        assert!(host.receive().await.is_err());
+        assert!(*host.lease_status().borrow());
+        host.close().await
+    }
+
+    #[tokio::test]
+    async fn native_signaling_never_negotiates_the_tailnet_stream() -> Result<()> {
+        let host = Identity::generate()?;
+        let client = Identity::generate()?;
+        let server = SignalingServer::with_workspace(
+            &host,
+            vec![],
+            vec![WorkspaceTrust {
+                certificate: decode_certificate(&client.public())?,
+                access: WorkspaceAccess {
+                    terminal: true,
+                    ..Default::default()
+                },
+            }],
+        )?;
+        let (left, right) = tokio::io::duplex(4096);
+        let (server, client) = tokio::join!(
+            server.accept_session_stream(left),
+            signaling::connect_with_protocol(
+                right,
+                &client,
+                decode_certificate(&host.public())?,
+                WORKSPACE_STREAM_ALPN,
+            ),
+        );
+        assert!(server.is_err() && client.is_err());
+        Ok(())
+    }
 
     #[test]
     fn workspace_declines_sdp_with_media_or_extra_data_sections() -> Result<()> {

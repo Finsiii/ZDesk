@@ -70,14 +70,17 @@ impl Terminal {
                 "profiles":available, "default_shell":default_shell
             }));
         };
-        pty.update(op == "terminal_send")?;
+        pty.update(op)?;
         let active = pty.active()?;
         let scrollback = request["scrollback"]
             .as_u64()
             .unwrap_or(0)
             .min(SCROLLBACK_ROWS as u64) as usize;
         let revision = request["revision"].as_u64();
-        let snapshot = if active && op == "terminal_poll" && revision == Some(pty.revision) {
+        let snapshot = if active
+            && matches!(op, "terminal_poll" | "terminal_send")
+            && revision == Some(pty.revision)
+        {
             json!({"active": true, "unchanged": true})
         } else {
             pty.snapshot(
@@ -295,17 +298,19 @@ impl Pty {
         Ok(())
     }
 
-    fn update(&mut self, interactive: bool) -> Result<()> {
+    fn update(&mut self, operation: &str) -> Result<()> {
         let written = self.flush_input()?;
-        if interactive && written > 0 {
-            let echo_window = Timespec {
-                tv_sec: 0,
-                tv_nsec: 8_000_000,
-            };
+        let read_window = match operation {
+            "terminal_open" => Some(80_000_000),
+            "terminal_send" if written > 0 => Some(8_000_000),
+            _ => None,
+        };
+        if let Some(tv_nsec) = read_window {
+            let wait = Timespec { tv_sec: 0, tv_nsec };
             let mut ready = [PollFd::new(&self.master, PollFlags::IN)];
-            match poll(&mut ready, Some(&echo_window)) {
+            match poll(&mut ready, Some(&wait)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(error) => return Err(error).context("Wait for terminal echo"),
+                Err(error) => return Err(error).context("Wait for terminal output"),
             }
         }
         let mut bytes_read = 0;

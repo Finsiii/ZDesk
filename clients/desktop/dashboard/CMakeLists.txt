@@ -8,9 +8,9 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 6.5 REQUIRED COMPONENTS Gui Network Quick QuickControls2)
 qt_add_executable(zdesk-dashboard main.cpp controller.cpp controller.hpp)
 qt_add_resources(zdesk-dashboard "dashboard" PREFIX "/" FILES Dashboard.qml)
-set(ZDESK_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/../../../assets")
+set(ZDESK_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/../../../assets/brand/drawable-nodpi")
 qt_add_resources(zdesk-dashboard "brand" PREFIX "/brand" BASE "${ZDESK_ASSETS}"
-    FILES "${ZDESK_ASSETS}/com.zerobits.zdesk.svg")
+    FILES "${ZDESK_ASSETS}/zdesk_icon.png")
 set(ZDESK_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../android/app/src/main/res/font")
 qt_add_resources(zdesk-dashboard "interface_font" PREFIX "/fonts" BASE "${ZDESK_FONT_DIR}"
     FILES "${ZDESK_FONT_DIR}/instrument_sans.ttf")

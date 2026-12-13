@@ -18,8 +18,8 @@ android {
         applicationId = "com.zerobits.zdesk"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         ndk.abiFilters += targetAbi?.let(::setOf) ?: supportedAbis
         buildConfigField("boolean", "ZDESK_TSNET_INCLUDED", includeTsnet.get().toString())
     }
@@ -35,6 +35,7 @@ android {
     }
 
     sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("rust/jniLibs"))
+    sourceSets.getByName("main").res.srcDir(rootProject.file("../../assets/brand"))
     if (includeTsnet.get()) {
         sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("tsnet/jniLibs"))
     }

@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
     QGuiApplication::setOrganizationName(QStringLiteral("ZeroBits"));
     QGuiApplication::setApplicationName(QStringLiteral("ZDesk Dashboard"));
     QGuiApplication::setDesktopFileName(QStringLiteral("com.zerobits.zdesk.dashboard"));
-    QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/brand/com.zerobits.zdesk.svg")));
+    QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/brand/zdesk_icon.png")));
     const auto families = QFontDatabase::applicationFontFamilies(
         QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/instrument_sans.ttf")));
     if (!families.isEmpty()) app.setFont(QFont(families.first()));

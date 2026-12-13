@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     QApplication::setOrganizationName(QStringLiteral("ZeroBits"));
     QApplication::setApplicationName(QStringLiteral("ZDesk"));
     QApplication::setDesktopFileName(QStringLiteral("com.zerobits.zdesk"));
-    QApplication::setWindowIcon(QIcon(QStringLiteral(":/brand/com.zerobits.zdesk.svg")));
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/brand/zdesk_icon.png")));
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QCommandLineParser arguments;
     arguments.addHelpOption();

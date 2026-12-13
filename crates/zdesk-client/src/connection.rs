@@ -177,8 +177,8 @@ impl Route {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(node) = &self.tailscale {
             let pinned = decode_certificate(profile)?;
-            let (stream, overlay) = node.open_session_once(self.address, fast).await?;
-            return WorkspaceSession::connect_overlay(stream, identity, pinned, overlay).await;
+            return WorkspaceSession::connect_tailnet(node, self.address, identity, pinned, fast)
+                .await;
         }
         let _ = fast;
         WorkspaceSession::connect_profile(self.address, identity, profile).await

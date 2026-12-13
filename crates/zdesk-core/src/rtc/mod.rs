@@ -8,6 +8,7 @@ mod overlay;
 mod resolution;
 mod video;
 mod workspace;
+mod workspace_stream;
 
 use std::{net::IpAddr, ops::Deref, sync::Arc, time::Duration};
 

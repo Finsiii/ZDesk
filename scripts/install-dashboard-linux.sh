@@ -29,7 +29,7 @@ install -D -m 644 deployment/systemd/zdesk-dashboard-host.service \
 
 entry="$desktop/com.zerobits.zdesk.dashboard.desktop"
 install -d "$desktop"
-install -D -m 644 assets/com.zerobits.zdesk.svg "$icons/com.zerobits.zdesk.svg"
+install -D -m 644 assets/brand/drawable-nodpi/zdesk_icon.png "$icons/com.zerobits.zdesk.png"
 sed -e "s|^Exec=.*|Exec=\"$prefix/bin/zdesk-dashboard\"|" \
     -e "/^TryExec=/d" deployment/linux/com.zerobits.zdesk.dashboard.desktop > "$entry"
 systemctl --user daemon-reload

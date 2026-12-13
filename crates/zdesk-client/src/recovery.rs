@@ -71,6 +71,21 @@ impl Recovery {
         let _ = online.wait_for(|online| !*online).await;
     }
 
+    pub(crate) async fn lost_connection_after(&self, grace: Duration) {
+        let mut online = self.online.clone();
+        loop {
+            if online.wait_for(|online| !*online).await.is_err() {
+                return;
+            }
+            if !matches!(
+                timeout(grace, online.wait_for(|online| *online)).await,
+                Ok(Ok(_))
+            ) {
+                return;
+            }
+        }
+    }
+
     pub(crate) async fn connect<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         tokio::select! {
             biased;

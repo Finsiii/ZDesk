@@ -97,6 +97,7 @@ internal fun WorkspaceScreen(
     doctor: () -> Unit,
     disconnect: () -> Unit,
 ) {
+    var selectedPage by remember(handle, requested) { mutableStateOf(requested) }
     if (details.state != "connected") {
         SessionWaiting(deviceName, details.state == "reconnecting", details.reconnectAttempt,
             phoneOnline, phoneInternet, disconnect)
@@ -111,18 +112,26 @@ internal fun WorkspaceScreen(
     }
     val firstPage = requested?.takeIf { it in available }
         ?: WorkspacePage.Metrics.takeIf { it in available } ?: available.firstOrNull()
-    var page by remember(handle, firstPage) { mutableStateOf(firstPage) }
+    val page = selectedPage?.takeIf { it in available } ?: firstPage
     val terminal = page == WorkspacePage.Terminal
     Column(
         Modifier.fillMaxSize()
             .then(if (terminal) Modifier.background(TerminalColors.background) else Modifier)
             .safeDrawingPadding().imePadding(),
     ) {
+        if (!phoneOnline) {
+            Text(
+                "Phone offline · Waiting for the network",
+                Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (!typing) WorkspaceHeader(
             deviceName, details, page, doctor, disconnect,
-            back = { if (terminal && firstPage != page) page = firstPage else disconnect() },
+            back = { if (terminal && firstPage != page) selectedPage = firstPage else disconnect() },
             destinations = if (terminal) available.filter { it != WorkspacePage.Terminal } else emptyList(),
-            navigate = { page = it },
+            navigate = { selectedPage = it },
         )
         if (firstPage == null) {
             Text("The host granted no workspace permissions.", Modifier.padding(16.dp))
@@ -135,7 +144,7 @@ internal fun WorkspaceScreen(
         val active = page?.takeIf { it in available } ?: firstPage
         val workspace = remember(handle, details.generation) { WorkspaceState(handle, details.generation) }
         BackHandler(enabled = !typing && (active != firstPage || workspace.transferring)) {
-            if (!workspace.transferring) page = firstPage
+            if (!workspace.transferring) selectedPage = firstPage
         }
         DisposableEffect(workspace) { onDispose { workspace.close() } }
         val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
@@ -156,7 +165,7 @@ internal fun WorkspaceScreen(
                 WorkspacePage.Metrics -> MetricsPage(workspace.metrics, workspace.processes, workspace::readProcesses)
                 WorkspacePage.Files -> FilesPage(
                     workspace, details.access.filesReadOnly, pickerActive,
-                    openTerminal = if (details.access.terminal) ({ page = WorkspacePage.Terminal }) else null,
+                    openTerminal = if (details.access.terminal) ({ selectedPage = WorkspacePage.Terminal }) else null,
                     modifier = Modifier.fillMaxSize(),
                 )
                 WorkspacePage.Terminal -> TerminalPage(workspace, typing, Modifier.fillMaxSize())
@@ -167,7 +176,7 @@ internal fun WorkspaceScreen(
             Text(workspace.error, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
         }
         if (!typing && !terminal) {
-            WorkspaceTabs(available, active, !workspace.transferring) { page = it }
+            WorkspaceTabs(available, active, !workspace.transferring) { selectedPage = it }
         }
     }
 }
@@ -723,7 +732,7 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         private set
     var terminalView by mutableStateOf("")
         private set
-    var terminalScreen by mutableStateOf<String?>(null)
+    var terminalScreen by mutableStateOf<JSONObject?>(null)
         private set
     var terminalHistory by mutableStateOf(0)
         private set
@@ -955,7 +964,9 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         var end = terminalInput.length.coerceAtMost(680)
         if (end < terminalInput.length && terminalInput[end - 1].isHighSurrogate()) end--
         val chunk = terminalInput.substring(0, end)
-        if (request("terminal_send", JSONObject().put("text", chunk))) terminalInput.delete(0, end)
+        val args = JSONObject().put("text", chunk)
+        if (terminalHistory == 0) terminalRevision?.let { args.put("revision", it) }
+        if (request("terminal_send", args)) terminalInput.delete(0, end)
     }
 
     private fun updateTerminal() {
@@ -1040,16 +1051,21 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                     terminalProfiles = List(profiles.length()) { profiles.optString(it) }.filter { it.isNotBlank() }
                     defaultShell = data.optString("default_shell")
                 }
-                terminalActive = op != "terminal_close" && data.optBoolean("active")
-                terminalHistory = data.optInt("scrollback")
+                val active = op != "terminal_close" && data.optBoolean("active")
+                val history = data.optInt("scrollback")
+                val revision = if (data.has("revision")) data.optLong("revision") else null
+                val changed = active != terminalActive || history != terminalHistory ||
+                    revision == null || revision != terminalRevision
+                terminalActive = active
+                terminalHistory = history
                 if (request.history == requestedHistory) requestedHistory = terminalHistory
-                terminalRevision = if (data.has("revision")) data.optLong("revision") else null
-                val view = if (op == "terminal_close") "" else data.optString("view")
-                val screen = data.optJSONObject("screen")?.toString()
-                if (view != terminalView || screen != terminalScreen) terminalActivityAt = SystemClock.elapsedRealtime()
-                terminalView = view
+                terminalRevision = revision
+                if (changed) {
+                    if (active) terminalActivityAt = SystemClock.elapsedRealtime()
+                    terminalView = data.optString("view")
+                    terminalScreen = data.optJSONObject("screen")
+                }
                 terminalShell = data.optString("shell", defaultShell)
-                terminalScreen = screen
                 if (!terminalActive) terminalInput.clear()
             }
             op == "clipboard_read" -> {

@@ -312,7 +312,7 @@ ApplicationWindow {
                     Image {
                         Layout.preferredWidth: 32
                         Layout.preferredHeight: 32
-                        source: "qrc:/brand/com.zerobits.zdesk.svg"
+                        source: "qrc:/brand/zdesk_icon.png"
                         sourceSize.width: 64
                         sourceSize.height: 64
                         smooth: true

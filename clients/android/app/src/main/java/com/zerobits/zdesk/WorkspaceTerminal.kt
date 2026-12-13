@@ -58,7 +58,7 @@ internal fun WorkspaceTerminal(
     defaultShell: String,
     shell: String,
     view: String,
-    screen: String?,
+    screen: JSONObject?,
     historyRows: Int,
     typing: Boolean,
     open: (String) -> Unit,
@@ -271,8 +271,7 @@ private data class TerminalFrame(
     }.trimEnd()
 
     companion object {
-        fun read(json: String): TerminalFrame? = runCatching {
-            val data = JSONObject(json)
+        fun read(data: JSONObject): TerminalFrame? = runCatching {
             val cols = data.getInt("cols").coerceIn(1, 180)
             val rows = data.getJSONArray("lines")
             val lines = List(minOf(rows.length(), 80)) { row ->

@@ -43,6 +43,19 @@ impl Authentication {
             .map(Some)
     }
 
+    pub(super) async fn accept_overlay<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        allow_pairing: bool,
+    ) -> Result<Option<(TlsStream<S>, SessionGrant)>> {
+        if let Self::Pairing(host) = self
+            && allow_pairing
+        {
+            return host.accept_overlay(stream).await;
+        }
+        self.signaling()?.accept_overlay(stream).await.map(Some)
+    }
+
     pub(super) fn signaling(&self) -> Result<Arc<SignalingServer>> {
         match self {
             Self::Static(server) => Ok(server.clone()),

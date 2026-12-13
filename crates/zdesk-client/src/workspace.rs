@@ -36,6 +36,7 @@ enum State {
         access: WorkspaceAccess,
         connection_type: ConnectionType,
         connect_ms: u64,
+        workspace_transport: &'static str,
         generation: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         tailscale_path: Option<&'static str>,
@@ -120,17 +121,25 @@ pub(crate) fn open(
             let Some(active) = route.as_ref() else { break };
             recovery.attempt = 0;
             generation = generation.wrapping_add(1).max(1);
+            let workspace_transport = peer.transport_name();
             session.update(State::Connected {
                 access: peer.access,
                 connection_type: peer.connection_type,
                 connect_ms: started.elapsed().as_millis() as u64,
+                workspace_transport,
                 generation,
                 tailscale_path: None,
             });
             session.reply_ms.store(0, Ordering::Relaxed);
             let result = tokio::select! {
                 biased;
-                _ = recovery.lost_connection() => Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into()),
+                _ = async {
+                    if workspace_transport == "tls_stream" {
+                        recovery.lost_connection_after(Duration::from_secs(5)).await;
+                    } else {
+                        recovery.lost_connection().await;
+                    }
+                } => Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into()),
                 result = session.run(&mut peer, &mut queued, &mut stopped) => result,
                 result = session.observe_tailscale_path(active), if provider == Provider::Tailscale => result,
             };

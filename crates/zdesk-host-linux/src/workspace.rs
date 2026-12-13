@@ -113,7 +113,7 @@ pub(super) async fn serve(
     let mut request_window = Instant::now();
     let mut requests = 0;
     tracing::info!(
-        path = ?peer.connection_type, access.metrics, access.files, access.terminal, access.clipboard,
+        path = ?peer.connection_type, transport = peer.transport_name(), access.metrics, access.files, access.terminal, access.clipboard,
         "Zero Video session opened"
     );
     let result = loop {

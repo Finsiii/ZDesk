@@ -29,7 +29,7 @@ use crate::{
     rtc::{WorkspaceAccess, private_address},
     signaling::{
         ALPN, HANDSHAKE_TIMEOUT, SessionGrant, SignalingServer, Trust, WORKSPACE_ALPN,
-        WorkspaceTrust, connect_with_protocol,
+        WORKSPACE_STREAM_ALPN, WorkspaceTrust, connect_with_protocol,
     },
 };
 
@@ -289,6 +289,21 @@ impl PairingHost {
         &self,
         stream: S,
     ) -> Result<Option<(server::TlsStream<S>, SessionGrant)>> {
+        self.accept_on(stream, false).await
+    }
+
+    pub async fn accept_overlay<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+    ) -> Result<Option<(server::TlsStream<S>, SessionGrant)>> {
+        self.accept_on(stream, true).await
+    }
+
+    async fn accept_on<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        overlay: bool,
+    ) -> Result<Option<(server::TlsStream<S>, SessionGrant)>> {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let handshake = timeout_at(
             deadline,
@@ -309,10 +324,13 @@ impl PairingHost {
                 self.enroll(&mut stream, deadline).await?;
                 Ok(None)
             }
-            Some(ALPN | WORKSPACE_ALPN) => {
+            Some(protocol)
+                if matches!(protocol, ALPN | WORKSPACE_ALPN)
+                    || (overlay && protocol == WORKSPACE_STREAM_ALPN) =>
+            {
                 let signaling = self.signaling()?;
-                let stream =
-                    timeout_at(deadline, handshake.into_stream(signaling.config())).await??;
+                let stream = timeout_at(deadline, handshake.into_stream(signaling.config(overlay)))
+                    .await??;
                 let grant = signaling.session_grant(&stream)?;
                 Ok(Some((stream, grant)))
             }

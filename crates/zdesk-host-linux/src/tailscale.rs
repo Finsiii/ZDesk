@@ -73,7 +73,7 @@ pub(super) async fn serve(
                 tasks.spawn(async move {
                     let accepted = tokio::select! {
                         _ = stopped.changed() => return,
-                        result = signaling.accept(socket, allow_pairing) => result,
+                        result = signaling.accept_overlay(socket, allow_pairing) => result,
                     };
                     let (mut tls, previous_grant) = match accepted {
                         Ok(Some(value)) => value,
@@ -114,9 +114,8 @@ pub(super) async fn serve(
                         return;
                     };
                     let result = async {
-                        let overlay = OverlayTransport::new(remote, node.datagrams(remote)?)?;
                         handoff::run(active, stopped, |stopped| {
-                            run_session(tls, grant, overlay, &sessions, stopped)
+                            run_session(tls, grant, || OverlayTransport::new(remote, node.datagrams(remote)?), &sessions, stopped)
                         }).await
                     }.await;
                     if let Err(error) = result {
@@ -202,7 +201,7 @@ async fn reopen_listener(
 async fn run_session(
     tls: tokio_rustls::server::TlsStream<UnixStream>,
     grant: SessionGrant,
-    overlay: OverlayTransport,
+    overlay: impl FnOnce() -> Result<OverlayTransport>,
     sessions: &Sessions,
     mut stopped: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -211,7 +210,7 @@ async fn run_session(
             let backend = sessions.backend.clone().context("desktop unavailable")?;
             let peer = tokio::select! {
                 _ = stopped.changed() => return Ok(()),
-                result = HostSession::accept_overlay(tls, sessions.media.format, control, audio, overlay) => result?,
+                result = HostSession::accept_overlay(tls, sessions.media.format, control, audio, overlay()?) => result?,
             };
             stream(
                 peer,
@@ -224,9 +223,16 @@ async fn run_session(
             .await
         }
         SessionGrant::Workspace { access } => {
+            let accept = async {
+                if WorkspaceSession::uses_tailnet_stream(&tls) {
+                    WorkspaceSession::accept_tailnet_stream(tls, access).await
+                } else {
+                    WorkspaceSession::accept_overlay(tls, access, overlay()?).await
+                }
+            };
             let peer = tokio::select! {
                 _ = stopped.changed() => return Ok(()),
-                result = WorkspaceSession::accept_overlay(tls, access, overlay) => result?,
+                result = accept => result?,
             };
             workspace::serve(
                 peer,
