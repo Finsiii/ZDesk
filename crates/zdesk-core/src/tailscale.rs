@@ -25,6 +25,7 @@ use webrtc_util::conn::Conn;
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 const DIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
+const NODE_HANDOFF_GRACE: Duration = Duration::from_secs(6);
 const PAIRING_ROUTE_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_TIMED_OUT: i32 = -2;
 const BRIDGE_STATE_BUSY: i32 = -3;
@@ -473,6 +474,13 @@ impl Node {
             })
             .await;
         }
+    }
+
+    pub fn keep_available(self: Arc<Self>) {
+        tokio::spawn(async move {
+            sleep(NODE_HANDOFF_GRACE).await;
+            spawn_blocking(move || drop(self));
+        });
     }
 
     pub async fn connect(self: &Arc<Self>, remote: SocketAddr) -> Result<UnixStream> {

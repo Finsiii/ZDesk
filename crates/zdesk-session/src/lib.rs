@@ -27,17 +27,19 @@ pub struct ReplyTooLarge;
 
 impl WorkspaceExchange {
     pub fn accepts(&self, operation: WorkspaceOperation) -> bool {
+        use WorkspaceOperation::{TerminalInput, TerminalPoll};
         match self.waiting.len() + self.replies.len() {
             0 => true,
-            1 if operation == WorkspaceOperation::TerminalInput => self
+            1 => self
                 .replies
                 .front()
                 .map(|(operation, _)| operation)
                 .or_else(|| self.waiting.front())
                 .is_some_and(|pending| {
                     matches!(
-                        pending,
-                        WorkspaceOperation::TerminalPoll | WorkspaceOperation::TerminalInput
+                        (pending, operation),
+                        (TerminalPoll | TerminalInput, TerminalInput)
+                            | (TerminalInput, TerminalPoll)
                     )
                 }),
             _ => false,

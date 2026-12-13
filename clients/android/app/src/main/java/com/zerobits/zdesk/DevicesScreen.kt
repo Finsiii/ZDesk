@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -264,16 +263,10 @@ internal fun DevicesScreen(
                                             DeviceIcon(DeviceGlyph.Display, color = MaterialTheme.colorScheme.primary)
                                             Text("Connect to your Linux computer", Modifier.semantics { heading() },
                                                 style = MaterialTheme.typography.headlineSmall)
-                                            Text("Scan the pairing QR code shown by your Linux host.",
+                                            Text(if (tailscale.requiresSignIn) "Sign in to your laptop’s tailnet before scanning its QR code."
+                                                else "Scan the pairing QR code shown by your Linux host.",
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Button(
-                                                onClick = scanQr,
-                                                enabled = !pairingInProgress && !tailscale.importing,
-                                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                                shape = MaterialTheme.shapes.medium,
-                                            ) {
-                                                Text(if (pairingInProgress) "Pairing…" else "Scan QR")
-                                            }
+                                            PairingButton(tailscale, pairingInProgress, scanQr, signInTailscale)
                                             TextButton(onClick = { pair(draft) }) { Text("Other ways to connect") }
                                         }
                                     }
@@ -406,8 +399,8 @@ internal fun DevicesScreen(
                                     }
                                     TextButton(onClick = { manualPair = false }) { Text("Use a QR code") }
                                 } else {
-                                    PairingOptions(scanQr, scanQrImage, pairingInProgress, tailscale.importing,
-                                        openLanLink, { manualPair = true }, share)
+                                    PairingOptions(scanQr, scanQrImage, pairingInProgress, tailscale,
+                                        signInTailscale, importTailscale, openLanLink, { manualPair = true }, share)
                                 }
                             }
                         }

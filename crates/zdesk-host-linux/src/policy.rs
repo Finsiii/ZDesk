@@ -26,7 +26,8 @@ impl Profile {
         match self {
             Self::Fixed => u16::MAX,
             Self::Eco => 3,
-            Self::Balanced | Self::Custom => 5,
+            Self::Balanced => 1,
+            Self::Custom => 5,
             Self::Quality => 6,
             Self::Performance => 8,
         }

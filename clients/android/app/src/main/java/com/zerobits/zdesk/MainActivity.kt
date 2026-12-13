@@ -79,14 +79,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.Lifecycle
 import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -171,7 +169,8 @@ class MainActivity : ComponentActivity() {
     private var tailscaleImporting by mutableStateOf(false)
     private var tailscaleSigningIn by mutableStateOf(false)
     private var tailscaleLoginUrl by mutableStateOf<Uri?>(null)
-    private var pendingTailnetPair by mutableStateOf<String?>(null)
+    private val tailscaleAvailability
+        get() = TailscaleAvailability(tailscaleIncluded, tailscaleConfigured, tailscaleImporting)
     private var tailscaleNetworkMonitor: TailscaleNetworkMonitor? = null
     private var devices by mutableStateOf<List<HostDevice>>(emptyList())
     private var pendingDevice: HostDevice? = null
@@ -215,7 +214,6 @@ class MainActivity : ComponentActivity() {
                                 openTailscaleBrowser(uri)
                             }
                         } catch (error: IllegalStateException) {
-                            pendingTailnetPair = null
                             notice = error.message ?: "Tailscale sign-in could not start."
                             return@launch
                         } finally {
@@ -224,33 +222,24 @@ class MainActivity : ComponentActivity() {
                             tailscaleLoginUrl = null
                             signInJob = null
                         }
-                        val pairing = pendingTailnetPair
-                        pendingTailnetPair = null
                         if (signedIn) {
                             tailscaleConfigured = true
                             notice = "Tailscale is ready."
-                            if (pairing != null) {
-                                lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
-                                if (canPair()) {
-                                    pairingInProgress = true
-                                    pairHost(pairing)
-                                }
-                            }
                         } else {
-                            notice = "Tailscale sign-in did not finish. Try again from Settings."
+                            notice = "Tailscale sign-in did not finish. Try again."
                         }
                     }
                 }
             }
             val scanQr = rememberLauncherForActivityResult(ScanContract()) { result ->
                 val value = result.contents ?: return@rememberLauncherForActivityResult
-                if (canPair()) {
+                if (canScanPairingQr()) {
                     pairingInProgress = true
                     activityScope.launch { pairHost(value) }
                 }
             }
             val pairingImage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { source ->
-                if (source != null && canPair()) {
+                if (source != null && canScanPairingQr()) {
                     pairingInProgress = true
                     activityScope.launch {
                         try {
@@ -421,7 +410,7 @@ class MainActivity : ComponentActivity() {
                                 getPreferences(MODE_PRIVATE).edit().putString("appearance", selected.name).apply()
                             },
                             scanQr = {
-                                if (canPair()) {
+                                if (canScanPairingQr()) {
                                     if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
                                         scanQr.launch(ScanOptions()
                                             .setCaptureActivity(PairingCaptureActivity::class.java)
@@ -435,7 +424,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             scanQrImage = {
-                                if (canPair()) {
+                                if (canScanPairingQr()) {
                                     try {
                                         pairingImage.launch(arrayOf("image/*"))
                                     } catch (_: ActivityNotFoundException) {
@@ -445,7 +434,7 @@ class MainActivity : ComponentActivity() {
                             },
                             pairingInProgress = pairingInProgress,
                             openLanLink = ::previewLanLink,
-                            tailscale = TailscaleAvailability(tailscaleIncluded, tailscaleConfigured, tailscaleImporting),
+                            tailscale = tailscaleAvailability,
                             signInTailscale = startTailscaleSignIn,
                             importTailscale = {
                                 if (canPair()) {
@@ -480,20 +469,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             dismissButton = {
-                                TextButton(onClick = {
-                                    pendingTailnetPair = null
-                                    signInJob?.cancel()
-                                }) { Text("Cancel") }
-                            },
-                        )
-                    } else if (pendingTailnetPair != null) {
-                        AlertDialog(
-                            onDismissRequest = { pendingTailnetPair = null },
-                            title = { Text("Connect through Tailscale") },
-                            text = { Text("Sign in to the host’s tailnet. ZDesk will continue pairing after sign-in.") },
-                            confirmButton = { Button(onClick = startTailscaleSignIn) { Text("Sign in") } },
-                            dismissButton = {
-                                TextButton(onClick = { pendingTailnetPair = null }) { Text("Cancel") }
+                                TextButton(onClick = { signInJob?.cancel() }) { Text("Cancel") }
                             },
                         )
                     }
@@ -603,6 +579,8 @@ class MainActivity : ComponentActivity() {
 
     private fun canPair() = handle == 0L && !pairingInProgress && !tailscaleImporting
 
+    private fun canScanPairingQr() = canPair() && !tailscaleAvailability.requiresSignIn
+
     private fun monitorTailscaleNetwork() {
         if (tailscaleNetworkMonitor == null) {
             getSystemService(ConnectivityManager::class.java)?.let { connectivity ->
@@ -631,8 +609,8 @@ class MainActivity : ComponentActivity() {
                 return
             }
             if (scanned.path == ConnectionPath.Tailscale && !tailscaleConfigured) {
-                if (tailscaleIncluded) pendingTailnetPair = value
-                else notice = "Install the ZDesk build with Tailscale support to pair using this QR code."
+                notice = if (tailscaleIncluded) "Sign in to Tailscale before pairing."
+                    else "Install the ZDesk build with Tailscale support to pair using this QR code."
                 return
             }
             if (scanned.path == ConnectionPath.Tailscale) monitorTailscaleNetwork()

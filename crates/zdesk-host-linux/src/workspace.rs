@@ -243,8 +243,8 @@ impl Operations {
                 );
                 files.handle(op, request, ensure_open)
             }
-            "terminal_open" | "terminal_send" | "terminal_poll" | "terminal_resize"
-            | "terminal_close" => {
+            "terminal_open" | "terminal_send" | "terminal_poll" | "terminal_history"
+            | "terminal_resize" | "terminal_close" => {
                 ensure!(self.access.terminal, "Terminal access is not authorized");
                 self.terminal.handle(op, request)
             }

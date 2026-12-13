@@ -52,6 +52,19 @@ fixture_start
 app_started=true
 "${adb[@]}" shell am start -S -W -n "$activity" -a "$package.DEBUG_CLEAR_TSNET_FIXTURE" >/dev/null
 "${adb[@]}" shell rm -f "$external/zdesk-tsnet-fixture.json" "$external/zdesk-tsnet-fixture.cert"
+if [[ "$pair_qr" == 1 ]]; then
+    "${adb[@]}" shell am start -S -W -f 0x10008000 -n "$activity" \
+        -a "$package.DEBUG_CONNECT" --ez tailscaleFixture true >/dev/null
+    tap_ui content-desc 'Add device'
+    read_ui
+    grep -q 'text="Sign in to Tailscale"' "$fixture/view.xml"
+    if grep -q 'text="Scan QR' "$fixture/view.xml"; then
+        printf 'QR scanning was available before Tailscale enrollment\n' >&2
+        exit 1
+    fi
+    grep -q 'text="Paste connection link"' "$fixture/view.xml"
+    printf '%s shows Tailscale sign-in before QR scanning and keeps LAN links available\n' "$device_label"
+fi
 
 target/tsnet/zdesk-tsnet-fixture -config-dir "$fixture" >"$fixture/control.log" 2>&1 &
 coordinator=$!
@@ -307,6 +320,49 @@ if [[ "$pair_qr" == 1 ]]; then
     done
     grep -Fq 'ZDESK-PAIR-81' "$fixture/view.xml"
     if [[ "${ZDESK_TEST_TERMINAL_HISTORY:-0}" == 1 ]]; then
+        swipe_terminal() {
+            read_ui
+            read -r x start end < <(python3 - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+viewport = next(node for node in ET.parse(sys.argv[1]).iter("node")
+                if node.get("content-desc") == "Terminal display")
+left, top, right, bottom = map(int, re.findall(r"\d+", viewport.get("bounds")))
+print((left + right) // 2, (2 * top + bottom) // 3, (top + 2 * bottom) // 3)
+PY
+)
+            local duration=350
+            case "${1:-}" in
+                one_older) end=$((start + row_drag)); duration=70 ;;
+                one_newer) end=$((start - row_drag)); duration=70 ;;
+            esac
+            "${adb[@]}" shell input swipe "$x" "$start" "$x" "$end" "$duration"
+        }
+        first_history_line() {
+            python3 - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+viewport = next(node for node in ET.parse(sys.argv[1]).iter("node")
+                if node.get("content-desc") == "Terminal display")
+print(int(re.search(r"ZDESK-HISTORY-(\d+)", viewport.get("text", ""))[1]))
+PY
+        }
+        "${adb[@]}" shell input text "stty%ssize"
+        "${adb[@]}" shell input keyevent KEYCODE_ENTER
+        read_ui
+        row_drag="$(python3 - "$fixture/view.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+viewport = next(node for node in ET.parse(sys.argv[1]).iter("node")
+                if node.get("content-desc") == "Terminal display")
+_, top, _, bottom = map(int, re.findall(r"\d+", viewport.get("bounds")))
+rows = int(re.search(r"^\s*(\d+) \d+\s*$", viewport.get("text", ""), re.M)[1])
+print(round((bottom - top) / rows * 1.25))
+PY
+)"
         "${adb[@]}" shell 'input text "seq%s-f%sZDESK-HISTORY-%03.0f%s1%s100"'
         "${adb[@]}" shell input keyevent KEYCODE_ENTER
         for _ in {1..10}; do
@@ -316,13 +372,12 @@ if [[ "$pair_qr" == 1 ]]; then
         grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"
         "${adb[@]}" shell input keyevent KEYCODE_BACK
         tap_ui text Keys
+        read_ui
+        button_first="$(first_history_line)"
         tap_ui text Older
         read_ui
         grep -Fq 'text="Live"' "$fixture/view.xml"
-        if grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"; then
-            printf 'Terminal still displays the latest line after scrolling back\n' >&2
-            exit 1
-        fi
+        test "$(first_history_line)" -eq "$((button_first - 1))"
         if [[ -n "${ZDESK_TEST_ARTIFACTS:-}" ]]; then
             "${adb[@]}" exec-out screencap -p >"$ZDESK_TEST_ARTIFACTS/waydroid-terminal-history.png"
         fi
@@ -332,8 +387,64 @@ if [[ "$pair_qr" == 1 ]]; then
             if grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"; then break; fi
         done
         grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"
-        printf 'Waydroid terminal displayed history and returned to live output\n'
+        first="$(first_history_line)"
+        swipe_terminal one_older
+        read_ui
+        test "$(first_history_line)" -eq "$((first - 1))"
+        swipe_terminal one_newer
+        read_ui
+        test "$(first_history_line)" -eq "$first"
+        printf 'Waydroid scrolled exactly one row in each direction with no fling\n'
+        swipe_terminal
+        for _ in {1..8}; do
+            read_ui
+            if grep -Fq 'text="Live"' "$fixture/view.xml" &&
+                ! grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'text="Live"' "$fixture/view.xml"
+        ! grep -Fq 'ZDESK-HISTORY-100' "$fixture/view.xml"
         tap_ui content-desc 'Show keyboard'
+        "${adb[@]}" shell 'input text "echo%sZDESK-AFTER-SWIPE-\$((80+3))"'
+        "${adb[@]}" shell input keyevent KEYCODE_ENTER
+        for _ in {1..10}; do
+            read_ui
+            if grep -Fq 'ZDESK-AFTER-SWIPE-83' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'ZDESK-AFTER-SWIPE-83' "$fixture/view.xml"
+        printf 'Waydroid scrolled terminal history with a swipe and returned to live output on typing\n'
+
+        cat >"$fixture/shared/fixture-tui.sh" <<'EOF'
+#!/bin/sh
+saved=$(stty -g)
+trap 'stty "$saved"; printf "\033[?1000;1006l\033[?1049l"' EXIT
+stty -echo -icanon
+printf '\033[?1049h\033[?1000;1006h\033[2J\033[HZDESK-TUI-READY\n'
+report=
+while [ "${report#*M}" = "$report" ]; do
+    byte=$(dd bs=1 count=1 status=none)
+    [ -n "$byte" ] || exit 1
+    report=$report$byte
+done
+received=$(printf '%s' "$report" | od -An -tx1)
+stty "$saved"
+printf '\033[?1000;1006l\033[?1049l'
+trap - EXIT
+printf 'ZDESK-TUI-KEYS%s\n' "$received"
+EOF
+        "${adb[@]}" shell input text "sh%s$fixture/shared/fixture-tui.sh"
+        "${adb[@]}" shell input keyevent KEYCODE_ENTER
+        for _ in {1..8}; do
+            read_ui
+            if grep -Fq 'ZDESK-TUI-READY' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'ZDESK-TUI-READY' "$fixture/view.xml"
+        swipe_terminal one_older
+        for _ in {1..8}; do
+            read_ui
+            if grep -Fq 'ZDESK-TUI-KEYS 1b 5b 3c 36 34' "$fixture/view.xml"; then break; fi
+        done
+        grep -Fq 'ZDESK-TUI-KEYS 1b 5b 3c 36 34' "$fixture/view.xml"
+        printf 'Waydroid swipe sent wheel-up events to the fullscreen terminal fixture\n'
     fi
     if [[ -n "${ZDESK_TEST_TAILSCALE_HOLD_SECONDS:-}" ]]; then
         sleep "$ZDESK_TEST_TAILSCALE_HOLD_SECONDS"

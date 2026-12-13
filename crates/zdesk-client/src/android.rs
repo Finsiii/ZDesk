@@ -175,11 +175,7 @@ extern "system" fn Java_com_zerobits_zdesk_NativeCore_redeemPairing(
                     )
                     .await?;
                     pairing::redeem(&link, &identity, socket).await?;
-                    // Keep the enrolled node available while Android saves the device and opens its desktop.
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(6)).await;
-                        tokio::task::spawn_blocking(move || drop(node));
-                    });
+                    node.keep_available();
                     Ok(())
                 } else {
                     let socket = tokio::net::TcpStream::connect(link.address)

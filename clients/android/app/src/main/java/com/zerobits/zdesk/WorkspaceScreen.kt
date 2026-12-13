@@ -82,6 +82,7 @@ internal enum class WorkspacePage(val title: String, val glyph: DeviceGlyph? = n
 private const val CLIPBOARD_BYTES = 2048
 private const val TERMINAL_INPUT_REPLY_MS = 8L
 private const val TERMINAL_INTERACTIVE_POLL_MS = 40L
+private const val TERMINAL_SCROLL_POLL_MS = 65L
 private const val TERMINAL_IDLE_POLL_MS = 200L
 private const val TERMINAL_HISTORY_ROWS = 400
 
@@ -668,8 +669,11 @@ private fun TerminalPage(workspace: WorkspaceState, typing: Boolean, modifier: M
         opening = workspace.terminalOpening,
         shell = workspace.terminalShell,
         view = workspace.terminalView,
+        firstRow = workspace.terminalFirstRow,
         screen = workspace.terminalScreen,
         historyRows = workspace.terminalHistory,
+        archive = workspace.history.archive,
+        alternateScreen = workspace.terminalAlternateScreen,
         typing = typing,
         open = workspace::openTerminal,
         close = workspace::closeTerminal,
@@ -692,9 +696,12 @@ private class WorkspaceState(private val handle: Long, private val generation: I
     private var terminalOpenRequested = true
     private var terminalCloseRequested = false
     private val terminalInput = StringBuilder()
+    val history = TerminalHistory()
     private var terminalActivityAt = 0L
     private var terminalPolledAt = 0L
     private var requestedHistory = 0
+    private var scrollbackRows = TERMINAL_HISTORY_ROWS
+    private var fastTerminalInput = false
     private var terminalRevision: Long? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var transfer by mutableStateOf<WorkspaceTransfer?>(null)
@@ -733,10 +740,16 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         private set
     var terminalView by mutableStateOf("")
         private set
+    var terminalFirstRow by mutableStateOf(0)
+        private set
     var terminalScreen by mutableStateOf<JSONObject?>(null)
         private set
     var terminalHistory by mutableStateOf(0)
         private set
+    var terminalAlternateScreen by mutableStateOf(false)
+        private set
+    private var terminalMouseSgr = false
+    private var terminalApplicationCursor = false
     var terminalShell by mutableStateOf("")
         private set
     private var terminalSize = IntSize.Zero
@@ -825,9 +838,24 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         wake.trySend(Unit)
     }
 
-    fun scrollTerminal(rows: Int) {
-        if (!terminalActive) return
-        requestedHistory = (requestedHistory + rows).coerceIn(0, TERMINAL_HISTORY_ROWS)
+    fun scrollTerminal(rows: Int, column: Int = 1, row: Int = 1) {
+        if (!terminalActive || rows == 0) return
+        if (terminalAlternateScreen) {
+            val event = if (terminalMouseSgr) {
+                val button = if (rows > 0) 64 else 65
+                val col = column.coerceIn(1, terminalSize.width.coerceAtLeast(1))
+                val line = row.coerceIn(1, terminalSize.height.coerceAtLeast(1))
+                "\u001b[<$button;$col;${line}M"
+            } else {
+                val prefix = if (terminalApplicationCursor) "\u001bO" else "\u001b["
+                prefix + if (rows > 0) "A" else "B"
+            }
+            typeTerminal(event.repeat(kotlin.math.abs(rows.coerceIn(-80, 80))))
+            return
+        }
+        val offset = (requestedHistory + rows).coerceIn(0, scrollbackRows)
+        if (offset == requestedHistory) return
+        requestedHistory = offset
         wake.trySend(Unit)
     }
 
@@ -848,22 +876,29 @@ private class WorkspaceState(private val handle: Long, private val generation: I
     }
 
     private fun canRequest(op: String) =
-        requests.isEmpty() || (op == "terminal_send" && requests.size == 1 &&
-            (pending?.op == "terminal_poll" || pending?.op == "terminal_send"))
+        requests.isEmpty() || (requests.size == 1 && when (op) {
+            "terminal_send" -> when (pending?.op) {
+                "terminal_poll", "terminal_history", "terminal_send" -> true
+                else -> false
+            }
+            "terminal_poll" -> fastTerminalInput && pending?.op == "terminal_send"
+            else -> false
+        })
 
     fun request(op: String, args: JSONObject = JSONObject()): Boolean {
         if (closed || (transferring && !isTransfer(op))) return false
+        val terminal = op.startsWith("terminal_")
         if (!canRequest(op)) {
-            if (op != "terminal_poll") error = "A workspace request is in progress. Try again."
+            if (!terminal) error = "A workspace request is in progress. Try again."
             return false
         }
-        if (op.startsWith("terminal_")) args.put("styled_only", true)
+        if (terminal) args.put("styled_only", true)
         val accepted = NativeCore.workspaceRequest(handle, generation, args.put("op", op).toString())
         if (accepted) {
             requests.addLast(Pending(op, args.optString("path"), args.optJSONObject("after"), args.optInt("scrollback")))
             wake.trySend(Unit)
         }
-        else error = "Could not send the workspace request."
+        else if (!terminal || op == "terminal_open") error = "Could not send the workspace request."
         return accepted
     }
 
@@ -880,7 +915,13 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                     } else reply(waiting, response, copyClipboard)
                 }
             }
-            if (page == WorkspacePage.Terminal && !terminalCloseRequested) flushTerminalInput()
+            if (page == WorkspacePage.Terminal && !terminalCloseRequested) {
+                if (terminalActive && fastTerminalInput && pending?.op == "terminal_send" &&
+                    canRequest("terminal_poll") &&
+                    SystemClock.elapsedRealtime() - terminalPolledAt >= terminalPollInterval()
+                ) pollTerminal()
+                flushTerminalInput()
+            }
             if (pending == null && transferring) {
                 transfer?.next()?.let { request(it.getString("op"), it) }
                 updateTransferStatus()
@@ -905,7 +946,14 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                     ) TERMINAL_INPUT_REPLY_MS else 24L
                 }
                 page == WorkspacePage.Terminal && terminalActive -> {
-                    (terminalPollInterval() - (SystemClock.elapsedRealtime() - terminalPolledAt))
+                    val period = when {
+                        requestedHistory != terminalHistory && requestedHistory != 0 -> TERMINAL_SCROLL_POLL_MS
+                        requestedHistory != 0 -> TERMINAL_IDLE_POLL_MS
+                        else -> terminalPollInterval()
+                    }
+                    val elapsed = if (requestedHistory != 0 && requestedHistory == terminalHistory) 0L
+                        else SystemClock.elapsedRealtime() - terminalPolledAt
+                    (period - elapsed)
                         .coerceAtLeast(TERMINAL_INPUT_REPLY_MS)
                 }
                 pending != null -> 40L
@@ -965,11 +1013,13 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         if (end < terminalInput.length && terminalInput[end - 1].isHighSurrogate()) end--
         val chunk = terminalInput.substring(0, end)
         val args = JSONObject().put("text", chunk)
-        if (terminalHistory == 0) terminalRevision?.let { args.put("revision", it) }
+        if (fastTerminalInput) args.put("input_only", true)
+        else if (terminalHistory == 0) terminalRevision?.let { args.put("revision", it) }
         if (request("terminal_send", args)) terminalInput.delete(0, end)
     }
 
     private fun updateTerminal() {
+        val sincePoll = SystemClock.elapsedRealtime() - terminalPolledAt
         when {
             terminalCloseRequested -> {
                 terminalCloseRequested = false
@@ -979,16 +1029,24 @@ private class WorkspaceState(private val handle: Long, private val generation: I
                 if (!terminalOpenRequested || terminalSize == IntSize.Zero) return
                 terminalOpenRequested = false
                 requestedHistory = 0
+                history.reset()
+                fastTerminalInput = false
+                scrollbackRows = TERMINAL_HISTORY_ROWS
                 terminalRevision = null
                 terminalOpening = request("terminal_open", dimensions())
                 if (terminalOpening) appliedSize = terminalSize
             }
             terminalInput.isNotEmpty() -> flushTerminalInput()
-            requestedHistory != terminalHistory -> pollTerminal()
             terminalSize != appliedSize -> {
                 if (request("terminal_resize", dimensions().put("scrollback", requestedHistory))) appliedSize = terminalSize
             }
-            SystemClock.elapsedRealtime() - terminalPolledAt >= terminalPollInterval() -> pollTerminal()
+            requestedHistory != terminalHistory -> {
+                if (requestedHistory == 0 || sincePoll >= TERMINAL_SCROLL_POLL_MS) pollTerminal()
+            }
+            requestedHistory == 0 && sincePoll >= terminalPollInterval() -> pollTerminal()
+            !terminalAlternateScreen -> history.before?.let { before ->
+                request("terminal_history", JSONObject().put("before", before))
+            }
         }
     }
 
@@ -996,6 +1054,8 @@ private class WorkspaceState(private val handle: Long, private val generation: I
         val args = JSONObject().put("scrollback", requestedHistory)
         if (requestedHistory == terminalHistory) {
             terminalRevision?.let { args.put("revision", it) }
+        } else if (requestedHistory > 0 && terminalHistory > 0) {
+            args.put("scrollback_delta", requestedHistory - terminalHistory)
         }
         if (request("terminal_poll", args)) terminalPolledAt = SystemClock.elapsedRealtime()
     }
@@ -1008,6 +1068,16 @@ private class WorkspaceState(private val handle: Long, private val generation: I
             return
         }
         if (op == "list") listingInFlight = false
+        if (op == "terminal_history" && data.optBoolean("ok")) {
+            if (data.optBoolean("active")) {
+                history.readPage(data)
+            } else {
+                terminalActive = false
+                terminalInput.clear()
+                history.reset()
+            }
+            return
+        }
         if (op == "preview") {
             val document = preview?.takeIf { it.path == request.path } ?: return
             preview = if (data.optBoolean("ok")) document.copy(
@@ -1054,17 +1124,27 @@ private class WorkspaceState(private val handle: Long, private val generation: I
             op.startsWith("terminal_") -> {
                 if (data.optBoolean("unchanged")) return
                 val active = op != "terminal_close" && data.optBoolean("active")
+                if (active && request.history > 0 && requestedHistory == 0) return
                 val history = data.optInt("scrollback")
                 val revision = if (data.has("revision")) data.optLong("revision") else null
+                scrollbackRows = data.optInt("scrollback_rows", TERMINAL_HISTORY_ROWS).coerceIn(0, TERMINAL_HISTORY_ROWS)
                 val changed = active != terminalActive || history != terminalHistory ||
                     revision == null || revision != terminalRevision
                 terminalActive = active
+                terminalAlternateScreen = data.optBoolean("alternate_screen")
+                terminalMouseSgr = data.optBoolean("mouse_sgr")
+                terminalApplicationCursor = data.optBoolean("application_cursor",
+                    data.optJSONObject("screen")?.optBoolean("application_cursor") == true)
+                fastTerminalInput = data.has("history_end")
+                if (active) this.history.observeFrame(data) else this.history.reset()
                 terminalHistory = history
-                if (request.history == requestedHistory) requestedHistory = terminalHistory
+                if (request.history != 0) requestedHistory += history - request.history
+                requestedHistory = requestedHistory.coerceIn(0, scrollbackRows)
                 terminalRevision = revision
                 if (changed) {
                     if (active) terminalActivityAt = SystemClock.elapsedRealtime()
                     terminalView = data.optString("view")
+                    terminalFirstRow = data.optInt("view_first_row").coerceIn(0, 80)
                     terminalScreen = data.optJSONObject("screen")
                 }
                 terminalShell = data.optString("shell")

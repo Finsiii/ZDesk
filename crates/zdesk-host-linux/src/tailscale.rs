@@ -86,10 +86,10 @@ pub(super) async fn serve(
                             return;
                         }
                     };
-                    let wait = match sessions.desktop_candidate(&tls, previous_grant) {
+                    let wait = match sessions.prepare_admission(&tls, previous_grant) {
                         Ok(wait) => wait,
                         Err(error) => {
-                            tracing::debug!(%error, "desktop admission rejected");
+                            tracing::debug!(%error, "session admission rejected");
                             return;
                         }
                     };

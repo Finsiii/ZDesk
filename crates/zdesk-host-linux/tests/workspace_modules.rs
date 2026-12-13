@@ -317,6 +317,106 @@ async fn workspace_terminal_closes_before_the_interactive_prompt() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn workspace_terminal_keeps_history_anchored_while_output_arrives() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let fixture = tempfile::tempdir()?;
+    let ready = fixture.path().join("ready");
+    let mut terminal = terminal::Terminal::default();
+    terminal.handle("terminal_open", &json!({"rows":16,"cols":80,"shell":"sh"}))?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text": format!(
+            "seq -f 'line-%03.0f' 1 80; (while [ ! -f '{}' ]; do sleep 0.02; done; seq -f 'line-%03.0f' 81 110) &\n",
+            ready.display()
+        )}),
+    )?;
+    wait_for_view(&mut terminal, "line-080")?;
+    let history = terminal.handle("terminal_poll", &json!({"scrollback":24}))?;
+    assert!(
+        history["view"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("line-050")
+    );
+    std::fs::write(&ready, [])?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let view = terminal.handle(
+            "terminal_poll",
+            &json!({"scrollback":24,"scrollback_delta":0}),
+        )?;
+        assert_eq!(view["view"], history["view"]);
+        if view["scrollback"].as_u64().unwrap_or_default() >= 54 {
+            let live = terminal.handle(
+                "terminal_poll",
+                &json!({"scrollback":0,"revision":view["revision"]}),
+            )?;
+            assert_eq!(live["scrollback"], 0);
+            assert!(
+                live["view"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("line-110")
+            );
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "background terminal output did not arrive"
+        );
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    terminal.handle("terminal_poll", &json!({"scrollback":24}))?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text":"echo input-after-history\n"}),
+    )?;
+    wait_for_view(&mut terminal, "input-after-history")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_terminal_pages_rolled_history_and_answers_cursor_queries() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut terminal = terminal::Terminal::default();
+    terminal.handle("terminal_open", &json!({"rows":16,"cols":80,"shell":"sh"}))?;
+    terminal.handle(
+        "terminal_send",
+        &json!({"text":"seq -f 'old-row-%03.0f' 1 450\n", "input_only":true}),
+    )?;
+    let live = wait_for_view(&mut terminal, "old-row-450")?;
+    assert!(live["history_start"].as_u64().unwrap_or_default() > 0);
+    let end = live["history_end"].as_u64().unwrap();
+    let recent = terminal.handle("terminal_history", &json!({"before":end}))?;
+    let first = recent["first"].as_u64().unwrap();
+    let rows = recent["lines"].as_array().unwrap();
+    assert!(!rows.is_empty() && rows.len() <= 64);
+    assert_eq!(first + rows.len() as u64, end);
+    assert!(recent.to_string().contains("old-row-430"));
+    let older = terminal.handle("terminal_history", &json!({"before":first}))?;
+    assert_eq!(
+        older["first"].as_u64().unwrap() + older["lines"].as_array().unwrap().len() as u64,
+        first
+    );
+
+    let acknowledgement = terminal.handle(
+        "terminal_send",
+        &json!({"input_only":true,"text":
+            "old=$(stty -g); stty -echo -icanon; printf '\\033[3;7H\\033[6n'; value=$(od -An -N6 -tx1); stty \"$old\"; printf '\\nquery-result:%s\\n' \"$value\"\n"
+        }),
+    )?;
+    assert_eq!(acknowledgement["unchanged"], true);
+    assert!(acknowledgement.get("screen").is_none());
+    wait_for_view(&mut terminal, "query-result: 1b 5b 33 3b 37 52")?;
+    Ok(())
+}
+
 fn wait_for_view(terminal: &mut terminal::Terminal, expected: &str) -> Result<serde_json::Value> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {

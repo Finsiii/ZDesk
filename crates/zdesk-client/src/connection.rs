@@ -202,6 +202,21 @@ impl Route {
             node.refresh_route().await;
         }
     }
+
+    pub(crate) fn close(self) -> tokio::task::JoinHandle<()> {
+        tokio::task::spawn_blocking(move || drop(self))
+    }
+
+    pub(crate) fn finish(self, keep_available: bool) {
+        if !keep_available {
+            self.close();
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(node) = self.tailscale {
+            node.keep_available();
+        }
+    }
 }
 
 #[cfg(test)]

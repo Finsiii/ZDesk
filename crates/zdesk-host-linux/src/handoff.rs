@@ -60,7 +60,7 @@ impl Handoff {
             .map(|(device, _)| device.clone())
     }
 
-    pub(super) fn revoke(&self, device: &str) -> Result<()> {
+    pub(super) fn release_device(&self, device: &str) -> Result<()> {
         let state = self
             .state
             .lock()
@@ -128,13 +128,10 @@ impl Drop for Active<'_> {
 }
 
 pub(super) async fn run<T, F: Future<Output = T>>(
-    active: Option<Active<'_>>,
+    mut active: Active<'_>,
     mut stopped: watch::Receiver<bool>,
     run: impl FnOnce(watch::Receiver<bool>) -> F,
 ) -> T {
-    let Some(mut active) = active else {
-        return run(stopped).await;
-    };
     let (stop, stopping) = watch::channel(false);
     let run = run(stopping);
     tokio::pin!(run);
@@ -156,9 +153,9 @@ mod tests {
     async fn revocation_only_releases_the_selected_device() -> Result<()> {
         let handoff = Handoff::default();
         let mut active = handoff.activate("phone".into())?;
-        handoff.revoke("other")?;
+        handoff.release_device("other")?;
         assert!(!active.released.has_changed()?);
-        handoff.revoke("phone")?;
+        handoff.release_device("phone")?;
         assert!(*active.released.borrow_and_update());
         assert_eq!(handoff.active_device().as_deref(), Some("phone"));
         drop(active);
@@ -177,7 +174,7 @@ mod tests {
         assert_eq!(handoff.candidate().as_deref(), Some("second"));
         let (_handle, stopped) = watch::channel(false);
         handoff.approve("second")?;
-        run(Some(first), stopped, |mut released| async move {
+        run(first, stopped, |mut released| async move {
             released.wait_for(|released| *released).await?;
             Ok::<_, anyhow::Error>(())
         })

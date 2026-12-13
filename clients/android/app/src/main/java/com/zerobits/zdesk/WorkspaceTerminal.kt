@@ -48,7 +48,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
 
 @Composable
 internal fun WorkspaceTerminal(
@@ -56,13 +58,16 @@ internal fun WorkspaceTerminal(
     opening: Boolean,
     shell: String,
     view: String,
+    firstRow: Int,
     screen: JSONObject?,
     historyRows: Int,
+    archive: TerminalArchive?,
+    alternateScreen: Boolean,
     typing: Boolean,
     open: () -> Unit,
     close: () -> Unit,
     resize: (IntSize) -> Unit,
-    scroll: (Int) -> Unit,
+    scroll: (Int, Int, Int) -> Unit,
     live: () -> Unit,
     type: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -72,9 +77,11 @@ internal fun WorkspaceTerminal(
     var alt by remember(active) { mutableStateOf(false) }
     var extraKeys by remember(active) { mutableStateOf(false) }
     var terminal by remember { mutableStateOf<TerminalViewport?>(null) }
+    var readingHistory by remember(active) { mutableStateOf(false) }
     val compactHeight = LocalConfiguration.current.screenHeightDp <= 480
     val frame = remember(screen) { screen?.let(TerminalFrame::read) }
     fun input(value: String) {
+        terminal?.returnToLive()
         val char = value.firstOrNull()
         var result = value
         if (control && char != null) {
@@ -95,9 +102,14 @@ internal fun WorkspaceTerminal(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
-                factory = { TerminalViewport(it, resize, scroll).also { viewport -> terminal = viewport } },
-                onRelease = { it.closeKeyboard() },
-                update = { it.update(active, view, frame, ::input) },
+                factory = {
+                    TerminalViewport(it, resize, scroll) { readingHistory = it }.also { viewport -> terminal = viewport }
+                },
+                onRelease = {
+                    it.returnToLive()
+                    it.closeKeyboard()
+                },
+                update = { it.update(active, view, firstRow, frame, archive, alternateScreen, ::input) },
             )
             if (opening) {
                 Text(
@@ -129,7 +141,10 @@ internal fun WorkspaceTerminal(
                         style = MaterialTheme.typography.labelMedium,
                         color = Color(TERMINAL_MUTED),
                     )
-                    if (historyRows > 0) TerminalKey("Live") { live() }
+                    if (readingHistory || historyRows > 0) TerminalKey("Live") {
+                        terminal?.returnToLive()
+                        live()
+                    }
                     SessionIconButton(SessionGlyph.Keyboard, "Show keyboard", Color(TERMINAL_FOREGROUND)) {
                         terminal?.openKeyboard()
                     }
@@ -161,8 +176,8 @@ internal fun WorkspaceTerminal(
                         HorizontalDivider(color = TerminalColors.edge)
                         Row(Modifier.fillMaxWidth()) {
                             TerminalKey("Alt", Modifier.weight(1f), selected = alt) { alt = !alt }
-                            TerminalKey("Older", Modifier.weight(1f)) { scroll(10) }
-                            TerminalKey("Newer", Modifier.weight(1f)) { scroll(-10) }
+                            TerminalKey("Older", Modifier.weight(1f)) { terminal?.scrollRows(1) }
+                            TerminalKey("Newer", Modifier.weight(1f)) { terminal?.scrollRows(-1) }
                             TerminalKey("Enter", Modifier.weight(1f)) { input("\r") }
                         }
                         for (row in terminalExtraKeys) {
@@ -226,43 +241,56 @@ internal object TerminalColors {
     val selection = Color(0xfff5f5f5)
 }
 
-private data class TerminalRun(
+internal data class TerminalRun(
     val column: Int, val text: String, val foreground: Int?, val background: Int?, val flags: Int, val width: Int,
 )
+
+internal data class TerminalHistoryLine(val runs: List<TerminalRun>, val plain: String? = null) {
+    fun text() = plain ?: plainRuns(runs)
+
+    companion object {
+        fun read(value: Any): TerminalHistoryLine? = when (value) {
+            is JSONArray -> runCatching { TerminalHistoryLine(readRuns(value, 180)) }.getOrNull()
+            is String -> TerminalHistoryLine(emptyList(), value)
+            else -> null
+        }
+    }
+}
+
+private fun readRuns(runs: JSONArray, cols: Int) = buildList {
+    for (index in 0 until minOf(runs.length(), cols)) {
+        val run = runs.getJSONArray(index)
+        val col = run.getInt(0)
+        val width = run.getInt(5)
+        if (col in 0 until cols && width in 1..(cols - col)) add(TerminalRun(
+            col, run.getString(1),
+            if (run.isNull(2)) null else run.getInt(2) or 0xff000000.toInt(),
+            if (run.isNull(3)) null else run.getInt(3) or 0xff000000.toInt(),
+            run.getInt(4), width,
+        ))
+    }
+}
+
+private fun plainRuns(line: List<TerminalRun>) = buildString {
+    var column = 0
+    for (run in line) {
+        repeat((run.column - column).coerceAtLeast(0)) { append(' ') }
+        append(run.text)
+        column = run.column + run.width
+    }
+}.trimEnd()
 
 private data class TerminalFrame(
     val lines: List<List<TerminalRun>>, val cursor: Pair<Int, Int>?, val applicationCursor: Boolean,
 ) {
-    fun plainText(): String = lines.joinToString("\n") { line ->
-        buildString {
-            var column = 0
-            for (run in line) {
-                repeat((run.column - column).coerceAtLeast(0)) { append(' ') }
-                append(run.text)
-                column = run.column + run.width
-            }
-        }.trimEnd()
-    }.trimEnd()
+    fun plainText(): String = lines.joinToString("\n", transform = ::plainRuns).trimEnd()
 
     companion object {
         fun read(data: JSONObject): TerminalFrame? = runCatching {
             val cols = data.getInt("cols").coerceIn(1, 180)
             val rows = data.getJSONArray("lines")
             val lines = List(minOf(rows.length(), 80)) { row ->
-                val runs = rows.getJSONArray(row)
-                buildList {
-                    for (index in 0 until minOf(runs.length(), cols)) {
-                        val run = runs.getJSONArray(index)
-                        val col = run.getInt(0)
-                        val width = run.getInt(5)
-                        if (col in 0 until cols && width in 1..(cols - col)) add(TerminalRun(
-                            col, run.getString(1),
-                            if (run.isNull(2)) null else run.getInt(2) or 0xff000000.toInt(),
-                            if (run.isNull(3)) null else run.getInt(3) or 0xff000000.toInt(),
-                            run.getInt(4), width,
-                        ))
-                    }
-                }
+                readRuns(rows.getJSONArray(row), cols)
             }
             val cursor = data.optJSONArray("cursor")
             TerminalFrame(lines, cursor?.let { it.getInt(0) to it.getInt(1) }, data.optBoolean("application_cursor"))
@@ -271,8 +299,10 @@ private data class TerminalFrame(
 }
 
 private class TerminalViewport(
-    context: Context, private val resize: (IntSize) -> Unit, private val scroll: (Int) -> Unit,
+    context: Context, private val resize: (IntSize) -> Unit, private val scroll: (Int, Int, Int) -> Unit,
+    private val historyChanged: (Boolean) -> Unit,
 ) : View(context) {
+    private data class TerminalPage(val archive: TerminalArchive, val frame: TerminalFrame?, val text: String, val firstRow: Int)
     private val keyboard = context.getSystemService(InputMethodManager::class.java)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
@@ -287,6 +317,11 @@ private class TerminalViewport(
     private var dragging = false
     private var frame: TerminalFrame? = null
     private var view = ""
+    private var firstRow = 0
+    private var archive: TerminalArchive? = null
+    private var pinned: TerminalPage? = null
+    private var historyOffsetRows = 0
+    private var alternateScreen = false
     private var active = false
     private var type: (String) -> Unit = {}
     private var composing = ""
@@ -297,13 +332,28 @@ private class TerminalViewport(
         setOnClickListener { openKeyboard() }
     }
 
-    fun update(active: Boolean, text: String, nextFrame: TerminalFrame?, type: (String) -> Unit) {
+    fun update(
+        active: Boolean, text: String, firstRow: Int, nextFrame: TerminalFrame?,
+        archive: TerminalArchive?, alternateScreen: Boolean, type: (String) -> Unit,
+    ) {
         this.type = type
+        this.alternateScreen = alternateScreen
+        this.archive = archive
+        val page = pinned
+        if (!active || alternateScreen) {
+            returnToLive()
+        } else if (archive != null && page != null && archive.epoch == page.archive.epoch &&
+            archive.end == page.archive.end && archive.rows.size > page.archive.rows.size
+        ) {
+            pinned = page.copy(archive = archive)
+            invalidate()
+        }
         if (this.active && !active) closeKeyboard()
         this.active = active
-        if (view != text || frame != nextFrame) {
+        if (view != text || frame != nextFrame || this.firstRow != firstRow) {
             view = text
             frame = nextFrame
+            this.firstRow = firstRow
             invalidate()
         }
     }
@@ -320,6 +370,47 @@ private class TerminalViewport(
         clearFocus()
     }
 
+    fun returnToLive() {
+        if (historyOffsetRows != 0) {
+            historyOffsetRows = 0
+            pinned = null
+            historyChanged(false)
+            invalidate()
+        }
+    }
+
+    fun scrollRows(rows: Int, x: Float = width / 2f, y: Float = height / 2f) {
+        if (archive == null || alternateScreen) {
+            scroll(rows, ((x - padding) / cellWidth).toInt() + 1, ((y - padding) / rowHeight).toInt() + 1)
+        } else {
+            moveHistory(historyOffsetRows + rows)
+        }
+    }
+
+    private fun moveHistory(offset: Int) {
+        val page = pinned ?: archive?.takeIf { it.rows.isNotEmpty() }?.let {
+            TerminalPage(it, frame, view, firstRow)
+        } ?: return
+        val next = offset.coerceIn(0, page.archive.rows.size)
+        if (next == historyOffsetRows) return
+        val wasReading = historyOffsetRows != 0
+        historyOffsetRows = next
+        val reading = next != 0
+        pinned = page.takeIf { reading }
+        if (reading != wasReading) historyChanged(reading)
+        postInvalidateOnAnimation()
+    }
+
+    private fun dragTo(x: Float, y: Float) {
+        val delta = y - touchY
+        if (!dragging && abs(delta) < touchSlop) return
+        dragging = true
+        val rows = (delta / rowHeight).toInt()
+        if (rows == 0) return
+        scrollRows(rows, x, y)
+        touchY += rows * rowHeight
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!active) return super.onTouchEvent(event)
         return when (event.actionMasked) {
@@ -329,18 +420,11 @@ private class TerminalViewport(
                 true
             }
             MotionEvent.ACTION_MOVE -> {
-                val delta = event.y - touchY
-                if (dragging || kotlin.math.abs(delta) >= touchSlop) {
-                    dragging = true
-                    val rows = (delta / rowHeight).toInt()
-                    if (rows != 0) {
-                        scroll(rows)
-                        touchY += rows * rowHeight
-                    }
-                }
+                dragTo(event.x, event.y)
                 true
             }
             MotionEvent.ACTION_UP -> {
+                dragTo(event.x, event.y)
                 if (!dragging) performClick()
                 true
             }
@@ -353,7 +437,17 @@ private class TerminalViewport(
         super.onInitializeAccessibilityNodeInfo(info)
         info.className = TextView::class.java.name
         info.contentDescription = "Terminal display"
-        info.text = view.ifEmpty { frame?.plainText().orEmpty() }
+        val page = pinned
+        info.text = if (page == null) {
+            view.ifEmpty { frame?.plainText().orEmpty() }
+        } else {
+            val visibleRows = ((height - 2 * padding) / rowHeight).toInt().coerceAtLeast(1)
+            val first = (page.archive.rows.size - historyOffsetRows)
+                .coerceIn(0, page.archive.rows.size)
+            val combined = page.archive.rows.asSequence().drop(first).map(TerminalHistoryLine::text) +
+                page.text.ifEmpty { page.frame?.plainText().orEmpty() }.lineSequence()
+            combined.take(visibleRows).joinToString("\n")
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -368,16 +462,51 @@ private class TerminalViewport(
         super.onDraw(canvas)
         canvas.save()
         canvas.clipRect(padding, padding, (width - padding).coerceAtLeast(padding), (height - padding).coerceAtLeast(padding))
-        val current = frame
+        val page = pinned
+        val historyOffset = historyOffsetRows * rowHeight
+        val current = if (page == null) frame else page.frame
+        if (page != null) {
+            val lines = page.archive.rows
+            val first = (lines.size - historyOffsetRows).coerceAtLeast(0)
+            for (index in first until lines.size) {
+                val y = padding + (index - lines.size) * rowHeight + historyOffset
+                if (y >= height - padding) break
+                val line = lines[index]
+                val text = line.plain
+                if (text == null) drawRuns(canvas, line.runs, y)
+                else drawText(canvas, text, y)
+            }
+        }
         if (current == null) {
-            paint.color = TERMINAL_FOREGROUND
-            for ((row, line) in view.lineSequence().withIndex()) {
-                canvas.drawText(line, padding, padding + row * rowHeight + baseline, paint)
+            val text = page?.text ?: view
+            for ((row, line) in text.lineSequence().withIndex()) {
+                val y = padding + ((page?.firstRow ?: firstRow) + row) * rowHeight + historyOffset
+                if (y >= height - padding) break
+                drawText(canvas, line, y)
             }
         } else {
             for ((row, runs) in current.lines.withIndex()) {
-                val y = padding + row * rowHeight
-                for (run in runs) {
+                val y = padding + row * rowHeight + historyOffset
+                if (y >= height - padding) break
+                drawRuns(canvas, runs, y)
+            }
+            current.cursor?.takeIf { page == null }?.let { (row, col) ->
+                val x = padding + col * cellWidth
+                val bottom = padding + (row + 1) * rowHeight
+                paint.color = TERMINAL_CURSOR
+                canvas.drawRect(x, bottom - 2 * resources.displayMetrics.density, x + cellWidth, bottom, paint)
+            }
+        }
+        canvas.restore()
+    }
+
+    private fun drawText(canvas: Canvas, text: String, y: Float) {
+        paint.color = TERMINAL_FOREGROUND
+        canvas.drawText(text, padding, y + baseline, paint)
+    }
+
+    private fun drawRuns(canvas: Canvas, runs: List<TerminalRun>, y: Float) {
+        for (run in runs) {
                     val x = padding + run.column * cellWidth
                     val fg = run.foreground ?: TERMINAL_FOREGROUND
                     val bg = run.background ?: TERMINAL_BACKGROUND
@@ -393,19 +522,10 @@ private class TerminalViewport(
                     paint.textSkewX = if (run.flags and 2 != 0) -.2f else 0f
                     paint.isUnderlineText = run.flags and 4 != 0
                     canvas.drawText(run.text, x, y + baseline, paint)
-                }
-            }
-            current.cursor?.let { (row, col) ->
-                val x = padding + col * cellWidth
-                val bottom = padding + (row + 1) * rowHeight
-                paint.color = TERMINAL_CURSOR
-                canvas.drawRect(x, bottom - 2 * resources.displayMetrics.density, x + cellWidth, bottom, paint)
-            }
         }
         paint.isFakeBoldText = false
         paint.textSkewX = 0f
         paint.isUnderlineText = false
-        canvas.restore()
     }
 
     override fun onCheckIsTextEditor() = active

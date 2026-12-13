@@ -109,10 +109,13 @@ pub(crate) fn open(
                 Ok(peer) => peer,
                 Err(error) if !recovery.should_retry(provider, generation, &error) => {
                     session.update(State::Failed { message: format!("{error:#}") });
+                    if let Some(active) = route.take() {
+                        active.finish(false);
+                    }
                     return;
                 }
                 Err(_) => {
-                    if !recovery.retry_route(provider, route.as_ref(), &mut stopped).await {
+                    if !recovery.retry_route(provider, &mut route, &mut stopped).await {
                         break;
                     }
                     continue;
@@ -156,6 +159,9 @@ pub(crate) fn open(
             if result.is_ok() || !recovery.next_attempt(&mut stopped).await {
                 break;
             }
+        }
+        if let Some(active) = route {
+            active.finish(generation != 0 && *stopped.borrow());
         }
         session.update(State::Closed);
     });
@@ -264,7 +270,7 @@ impl Session {
         };
         use WorkspaceOperation::{Metrics, Other, TerminalInput, TerminalPoll};
         let operation = match op.as_str() {
-            "terminal_poll" => TerminalPoll,
+            "terminal_poll" | "terminal_history" => TerminalPoll,
             "terminal_send" => TerminalInput,
             "metrics" => Metrics,
             _ => Other,

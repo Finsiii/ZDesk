@@ -45,23 +45,49 @@ internal fun readLanLink(value: String): HostDevice? {
 }
 
 @Composable
+internal fun PairingButton(
+    tailscale: TailscaleAvailability,
+    pairing: Boolean,
+    scanQr: () -> Unit,
+    signInTailscale: () -> Unit,
+) {
+    Button(
+        onClick = if (tailscale.requiresSignIn) signInTailscale else scanQr,
+        enabled = !pairing && !tailscale.importing,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) {
+        Text(when {
+            pairing -> "Pairing…"
+            tailscale.requiresSignIn -> "Sign in to Tailscale"
+            else -> "Scan QR"
+        })
+    }
+}
+
+@Composable
 internal fun PairingOptions(
     scanQr: () -> Unit,
     scanQrImage: () -> Unit,
     pairing: Boolean,
-    importing: Boolean,
+    tailscale: TailscaleAvailability,
+    signInTailscale: () -> Unit,
+    importTailscale: () -> Unit,
     openLink: (String) -> Unit,
     manual: () -> Unit,
     share: () -> Unit,
 ) {
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    val enabled = !pairing && !importing
-    Text("Scan the pairing QR code shown by your Linux host.")
-    Button(onClick = scanQr, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-        Text(if (pairing) "Pairing…" else "Scan QR")
-    }
-    OutlinedButton(onClick = scanQrImage, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-        Text("Scan QR image")
+    val enabled = !pairing && !tailscale.importing
+    Text(if (tailscale.requiresSignIn) "Sign in to your laptop’s tailnet before scanning its QR code."
+        else "Scan the pairing QR code shown by your Linux host.")
+    PairingButton(tailscale, pairing, scanQr, signInTailscale)
+    if (tailscale.requiresSignIn) {
+        TextButton(onClick = importTailscale, enabled = enabled) { Text("Import Tailscale configuration") }
+    } else {
+        OutlinedButton(onClick = scanQrImage, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+            Text("Scan QR image")
+        }
     }
     TextButton(
         enabled = enabled,

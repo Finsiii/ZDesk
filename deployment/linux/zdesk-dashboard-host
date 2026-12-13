@@ -57,4 +57,4 @@ fi
 export ZDESK_TSNET_LIBRARY="$PWD/libzdesk_tsnet.so"
 exec ./zdesk-host serve "${network[@]}" "${display[@]}" \
     --pair control --pair-workspace metrics,terminal,files-read --file-root "$share" \
-    --dashboard-socket "$runtime/host.sock"
+    --dashboard-socket "$runtime/host.sock" --profile balanced

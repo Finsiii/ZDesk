@@ -78,9 +78,9 @@ development build to update that installation while keeping its saved pairing.
 ## Get connected
 
 1. On Linux, install and open **ZDesk Dashboard** from the application menu.
-2. Sign in to **Tailscale** in the dashboard. On Android, open ZDesk and use
-   **Settings → Sign in to Tailscale** to join the same tailnet. Tailscale is
-   built into both apps.
+2. Sign in to **Tailscale** in the dashboard. On Android, tap **Sign in to
+   Tailscale** from **Devices** or **Add device** to join the same tailnet.
+   ZDesk enables **Scan QR** after sign-in.
 3. In the dashboard, select **Start host**. Under **Pair a phone**, choose the
    permissions and select **Show pairing QR**.
 4. On Android, tap **Add device → Scan QR** and scan the dashboard.

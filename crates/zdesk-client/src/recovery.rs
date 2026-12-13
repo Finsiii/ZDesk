@@ -114,18 +114,26 @@ impl Recovery {
     pub(crate) async fn retry_route(
         &mut self,
         provider: Provider,
-        route: Option<&Route>,
+        route: &mut Option<Route>,
         stop: &mut watch::Receiver<bool>,
     ) -> bool {
-        if provider == Provider::Tailscale
-            && self.attempt == 3
-            && self.is_online()
-            && let Some(route) = route
-        {
-            tokio::select! {
-                biased;
-                _ = stop.changed() => return false,
-                _ = timeout(Duration::from_secs(2), route.refresh_overlay()) => {}
+        if provider == Provider::Tailscale && self.is_online() {
+            if self.attempt == 1
+                && let Some(active) = route.as_ref()
+            {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return false,
+                    _ = timeout(Duration::from_secs(2), active.refresh_overlay()) => {}
+                }
+            } else if self.attempt == 3
+                && let Some(stale) = route.take()
+            {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return false,
+                    _ = timeout(Duration::from_secs(3), stale.close()) => {}
+                }
             }
         }
         self.next_attempt(stop).await

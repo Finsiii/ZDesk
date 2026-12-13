@@ -135,7 +135,6 @@ internal fun SessionWaiting(
             Text(
                 when {
                     !phoneOnline -> "Phone is offline"
-                    reconnecting && phoneInternet == true -> "Laptop unreachable"
                     reconnecting -> "Reconnecting…"
                     else -> "Connecting…"
                 },

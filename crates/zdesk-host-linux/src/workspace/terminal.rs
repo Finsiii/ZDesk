@@ -1,5 +1,6 @@
 use std::{
     env,
+    fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write},
     num::NonZeroU16,
@@ -31,12 +32,57 @@ const MAX_ROWS: u64 = 80;
 const MAX_COLS: u64 = 180;
 const MAX_STYLED_RUNS: usize = 320;
 const MAX_STYLED_RESPONSE: usize = 15 * 1024;
+const MAX_HISTORY_BYTES: usize = 8 * 1024;
+const MAX_HISTORY_PAGE_ROWS: usize = 64;
 const SCROLLBACK_ROWS: usize = 400;
 const SHELLS: [&str; 3] = ["zsh", "bash", "sh"];
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 #[derive(Default)]
 pub(super) struct Terminal(Option<Pty>);
+
+#[derive(Default)]
+struct History {
+    discarded: u64,
+    epoch: u64,
+    responses: Vec<u8>,
+}
+
+impl vt100::Callbacks for History {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate: bool) {
+        if !alternate {
+            self.discarded += 1;
+        }
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        prefix: Option<u8>,
+        intermediate: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        if intermediate.is_some() || self.responses.len() > MAX_INPUT - 32 {
+            return;
+        }
+        match (prefix, params, command) {
+            (None, [[5]], 'n') => self.responses.extend_from_slice(b"\x1b[0n"),
+            (None | Some(b'?'), [[6]], 'n') => {
+                let mut reply = String::new();
+                let (row, column) = screen.cursor_position();
+                let column = column.saturating_add(1).min(screen.size().1.get());
+                let prefix = if prefix.is_some() { "?" } else { "" };
+                let _ = write!(reply, "\x1b[{prefix}{};{column}R", row + 1);
+                self.responses.extend_from_slice(reply.as_bytes());
+            }
+            (None, [] | [[0]], 'c') => self.responses.extend_from_slice(b"\x1b[?1;2c"),
+            _ => {}
+        }
+    }
+}
+
+type Parser = vt100::Parser<History>;
 
 impl Terminal {
     pub(super) async fn read_ready(&mut self) -> Result<()> {
@@ -62,17 +108,27 @@ impl Terminal {
 
     fn read_output(
         master: &mut File,
-        parser: &mut vt100::Parser,
+        parser: &mut Parser,
         revision: &mut u64,
         closed: &mut bool,
     ) -> io::Result<()> {
+        flush_pty(master, &mut parser.callbacks_mut().responses)?;
         let mut bytes_read = 0;
         let mut buffer = [0; 4096];
         while bytes_read < OUTPUT_PER_READ {
             match master.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
+                    let history = parser.screen().scrollback_len();
+                    let alternate = parser.screen().alternate_screen();
                     parser.process(&buffer[..count]);
+                    flush_pty(master, &mut parser.callbacks_mut().responses)?;
+                    if !alternate
+                        && !parser.screen().alternate_screen()
+                        && parser.screen().scrollback_len() < history
+                    {
+                        parser.callbacks_mut().epoch += 1;
+                    }
                     *revision += 1;
                     bytes_read += count;
                 }
@@ -105,7 +161,7 @@ impl Terminal {
                 self.require_open()?.enqueue(text)?;
             }
             "terminal_close" => drop(self.0.take()),
-            "terminal_poll" => {}
+            "terminal_poll" | "terminal_history" => {}
             _ => bail!("Unknown terminal operation"),
         }
         let Some(pty) = &mut self.0 else {
@@ -117,15 +173,43 @@ impl Terminal {
                 "profiles":available, "default_shell":default_shell
             }));
         };
+        if op == "terminal_send" && request["input_only"].as_bool().unwrap_or(false) {
+            pty.flush_input()?;
+            if pty.active()? {
+                return Ok(json!({"active": true, "unchanged": true}));
+            }
+            drop(self.0.take());
+            return Ok(json!({"active": false}));
+        }
         pty.update(op)?;
         let active = pty.active()?;
+        if op == "terminal_history" {
+            let page = pty.history_page(request["before"].as_u64(), active);
+            if !active {
+                drop(self.0.take());
+            }
+            return Ok(page);
+        }
         let scrollback = request["scrollback"]
             .as_u64()
             .unwrap_or(0)
             .min(SCROLLBACK_ROWS as u64) as usize;
+        let current = pty.parser.screen().scrollback();
+        let scrollback = if op == "terminal_poll" && scrollback > 0 && current > 0 {
+            request["scrollback_delta"]
+                .as_i64()
+                .map_or(scrollback, |delta| {
+                    let bound = SCROLLBACK_ROWS as i64;
+                    current.saturating_add_signed(delta.clamp(-bound, bound) as isize)
+                })
+        } else {
+            scrollback
+        };
+        let scrollback = scrollback.min(pty.parser.screen().scrollback_len());
         let revision = request["revision"].as_u64();
         let snapshot = if active
             && matches!(op, "terminal_poll" | "terminal_send")
+            && current == scrollback
             && revision == Some(pty.revision)
         {
             json!({"active": true, "unchanged": true})
@@ -251,7 +335,7 @@ impl Dimensions {
 struct Pty {
     master: AsyncFd<File>,
     child: Child,
-    parser: vt100::Parser,
+    parser: Parser,
     revision: u64,
     output_closed: bool,
     input: Vec<u8>,
@@ -313,7 +397,12 @@ impl Pty {
         Ok(Self {
             master,
             child,
-            parser: vt100::Parser::new(size.rows, size.cols, SCROLLBACK_ROWS),
+            parser: Parser::new_with_callbacks(
+                size.rows,
+                size.cols,
+                SCROLLBACK_ROWS,
+                History::default(),
+            ),
             revision: 0,
             output_closed: false,
             input: Vec::new(),
@@ -323,6 +412,9 @@ impl Pty {
 
     fn resize(&mut self, size: Dimensions) -> Result<()> {
         tcsetwinsize(self.master.get_ref(), size.winsize())?;
+        if self.parser.screen().size().1 != size.cols {
+            self.parser.callbacks_mut().epoch += 1;
+        }
         self.parser.set_size(size.rows, size.cols);
         self.revision += 1;
         Ok(())
@@ -377,33 +469,32 @@ impl Pty {
     }
 
     fn flush_input(&mut self) -> Result<usize> {
-        if self.input.is_empty() {
+        let responses = &mut self.parser.callbacks_mut().responses;
+        flush_pty(self.master.get_mut(), responses).context("Write terminal response")?;
+        if !responses.is_empty() {
             return Ok(0);
         }
-        match self.master.get_mut().write(&self.input) {
-            Ok(written) => {
-                self.input.drain(..written);
-                Ok(written)
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) || error.raw_os_error() == Some(libc::EIO) =>
-            {
-                Ok(0)
-            }
-            Err(error) => Err(error).context("Write terminal input"),
-        }
+        flush_pty(self.master.get_mut(), &mut self.input).context("Write terminal input")
     }
 
     fn snapshot(&mut self, active: bool, scrollback: usize, styled_only: bool) -> Value {
-        self.parser.screen_mut().set_scrollback(scrollback);
+        if self.parser.screen().scrollback() != scrollback {
+            self.parser.screen_mut().set_scrollback(scrollback);
+        }
+        // vt100 advances a nonzero offset as output arrives, keeping the visible history anchored.
         let screen = self.parser.screen();
         let mut reply = json!({
             "active": active, "truncated": false,
             "shell": self.shell, "scrollback": screen.scrollback(), "revision": self.revision,
+            "scrollback_rows": screen.scrollback_len(), "alternate_screen": screen.alternate_screen(),
+            "application_cursor": screen.application_cursor(),
+            "mouse_sgr": screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+                && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr,
         });
+        let (start, end) = self.history_bounds();
+        reply["history_start"] = json!(start);
+        reply["history_end"] = json!(end);
+        reply["history_epoch"] = json!(self.parser.callbacks().epoch);
         if !styled_only {
             append_plain_view(&mut reply, screen);
         }
@@ -416,10 +507,92 @@ impl Pty {
             }
         }
         if styled_only && reply.get("screen").is_none() {
-            append_plain_view(&mut reply, screen);
+            let mut view = String::new();
+            let mut first_row = 0usize;
+            for row in screen.rows(0, screen.size().1.get()) {
+                view.push_str(&row);
+                view.push('\n');
+                while view.len() > MAX_VIEW_BYTES {
+                    let Some(end) = view.find('\n') else { break };
+                    view.drain(..=end);
+                    first_row += 1;
+                }
+            }
+            reply["view"] = json!(view.trim_end_matches('\n'));
+            reply["view_first_row"] = json!(first_row);
+            reply["truncated"] = json!(first_row != 0);
         }
-        self.parser.screen_mut().set_scrollback(0);
         reply
+    }
+
+    fn history_bounds(&self) -> (u64, u64) {
+        let start = self.parser.callbacks().discarded;
+        (start, start + self.parser.screen().scrollback_len() as u64)
+    }
+
+    fn history_page(&mut self, before: Option<u64>, active: bool) -> Value {
+        let (start, end) = self.history_bounds();
+        let mut cursor = before.unwrap_or(end).clamp(start, end);
+        let previous = self.parser.screen().scrollback();
+        let (height, width) = self.parser.screen().size();
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        'page: while cursor > start && rows.len() < MAX_HISTORY_PAGE_ROWS {
+            let count = (cursor - start)
+                .min(u64::from(height.get()))
+                .min((MAX_HISTORY_PAGE_ROWS - rows.len()) as u64);
+            let offset = (end - (cursor - count)) as usize;
+            self.parser.screen_mut().set_scrollback(offset);
+            let screen = self.parser.screen();
+            for row in (0..count as u16).rev() {
+                let cell_runs = styled_row(screen, row, width.get(), &mut 0, &mut 0);
+                let mut line = cell_runs.map_or(Value::Null, |runs| json!(runs));
+                let mut encoded = line.to_string().len() + 1;
+                if line.is_null() || encoded > MAX_HISTORY_BYTES {
+                    let text = screen
+                        .rows(0, width.get())
+                        .nth(row as usize)
+                        .unwrap_or_default();
+                    line = json!(
+                        &text[..text.floor_char_boundary(text.len().min(MAX_VIEW_BYTES / 2))]
+                    );
+                    encoded = line.to_string().len() + 1;
+                }
+                if bytes + encoded > MAX_HISTORY_BYTES {
+                    break 'page;
+                }
+                rows.push(line);
+                bytes += encoded;
+                cursor -= 1;
+            }
+        }
+        self.parser.screen_mut().set_scrollback(previous);
+        rows.reverse();
+        json!({
+            "active": active, "history_start": start, "history_end": end,
+            "history_epoch": self.parser.callbacks().epoch, "first": cursor, "lines": rows,
+        })
+    }
+}
+
+fn flush_pty(master: &mut File, bytes: &mut Vec<u8>) -> io::Result<usize> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    match master.write(bytes) {
+        Ok(written) => {
+            bytes.drain(..written);
+            Ok(written)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || error.raw_os_error() == Some(libc::EIO) =>
+        {
+            Ok(0)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -457,48 +630,7 @@ fn styled_screen(screen: &vt100::Screen) -> Option<StyledScreen> {
     let mut text_bytes = 0;
     let mut lines = Vec::with_capacity(rows.into());
     for row in 0..rows {
-        let mut line: Vec<StyledRun> = Vec::new();
-        for col in 0..cols {
-            let cell = screen.cell(row, col)?;
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let fg = rgb(cell.fgcolor());
-            let bg = rgb(cell.bgcolor());
-            let flags = u8::from(cell.bold())
-                | u8::from(cell.italic()) << 1
-                | u8::from(cell.underline()) << 2
-                | u8::from(cell.inverse()) << 3
-                | u8::from(cell.dim()) << 4;
-            if !cell.has_contents() && bg.is_none() && flags & 8 == 0 {
-                continue;
-            }
-            let text = if cell.has_contents() {
-                cell.contents()
-            } else {
-                " "
-            };
-            text_bytes += text.len();
-            if text_bytes > MAX_VIEW_BYTES {
-                return None;
-            }
-            let width = if cell.is_wide() { 2 } else { 1 };
-            if let Some(run) = line.last_mut()
-                && run.0 + run.5 == col
-                && (run.2, run.3, run.4) == (fg, bg, flags)
-                && width == 1
-            {
-                run.1.push_str(text);
-                run.5 += width;
-            } else {
-                count += 1;
-                if count > MAX_STYLED_RUNS {
-                    return None;
-                }
-                line.push(StyledRun(col, text.into(), fg, bg, flags, width));
-            }
-        }
-        lines.push(line);
+        lines.push(styled_row(screen, row, cols, &mut count, &mut text_bytes)?);
     }
     Some(StyledScreen {
         rows,
@@ -508,6 +640,57 @@ fn styled_screen(screen: &vt100::Screen) -> Option<StyledScreen> {
         application_cursor: screen.application_cursor(),
         lines,
     })
+}
+
+fn styled_row(
+    screen: &vt100::Screen,
+    row: u16,
+    cols: u16,
+    count: &mut usize,
+    text_bytes: &mut usize,
+) -> Option<Vec<StyledRun>> {
+    let mut line: Vec<StyledRun> = Vec::new();
+    for col in 0..cols {
+        let cell = screen.cell(row, col)?;
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let fg = rgb(cell.fgcolor());
+        let bg = rgb(cell.bgcolor());
+        let flags = u8::from(cell.bold())
+            | u8::from(cell.italic()) << 1
+            | u8::from(cell.underline()) << 2
+            | u8::from(cell.inverse()) << 3
+            | u8::from(cell.dim()) << 4;
+        if !cell.has_contents() && bg.is_none() && flags & 8 == 0 {
+            continue;
+        }
+        let text = if cell.has_contents() {
+            cell.contents()
+        } else {
+            " "
+        };
+        *text_bytes += text.len();
+        if *text_bytes > MAX_VIEW_BYTES {
+            return None;
+        }
+        let width = if cell.is_wide() { 2 } else { 1 };
+        if let Some(run) = line.last_mut()
+            && run.0 + run.5 == col
+            && (run.2, run.3, run.4) == (fg, bg, flags)
+            && width == 1
+        {
+            run.1.push_str(text);
+            run.5 += width;
+        } else {
+            *count += 1;
+            if *count > MAX_STYLED_RUNS {
+                return None;
+            }
+            line.push(StyledRun(col, text.into(), fg, bg, flags, width));
+        }
+    }
+    Some(line)
 }
 
 fn rgb(color: vt100::Color) -> Option<u32> {

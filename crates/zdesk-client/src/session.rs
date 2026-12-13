@@ -255,10 +255,13 @@ pub(crate) fn open_requested(
                 Ok(peer) => peer,
                 Err(error) if !recovery.should_retry(provider, generation, &error) => {
                     session.fail(error);
+                    if let Some(active) = route.take() {
+                        active.finish(false);
+                    }
                     return;
                 }
                 Err(_) => {
-                    if !recovery.retry_route(provider, route.as_ref(), &mut stopped).await {
+                    if !recovery.retry_route(provider, &mut route, &mut stopped).await {
                         break;
                     }
                     continue;
@@ -311,6 +314,9 @@ pub(crate) fn open_requested(
             {
                 break;
             }
+        }
+        if let Some(active) = route {
+            active.finish(generation != 0 && *stopped.borrow());
         }
         session.update(State::Closed);
     });

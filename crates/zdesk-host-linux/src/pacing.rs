@@ -21,6 +21,7 @@ pub struct Control {
     start: Instant,
     input_until_ms: AtomicU64,
     fps: AtomicU16,
+    active_fps: AtomicU16,
     skipped: AtomicU64,
 }
 
@@ -30,6 +31,7 @@ impl Control {
             start: Instant::now(),
             input_until_ms: AtomicU64::new(0),
             fps: AtomicU16::new(fps),
+            active_fps: AtomicU16::new(fps),
             skipped: AtomicU64::new(0),
         }
     }
@@ -45,6 +47,14 @@ impl Control {
 
     pub fn skipped(&self) -> u64 {
         self.skipped.load(Ordering::Relaxed)
+    }
+
+    pub fn active_fps(&self, profile: Profile) -> u16 {
+        if profile == Profile::Fixed {
+            self.fps.load(Ordering::Relaxed)
+        } else {
+            self.active_fps.load(Ordering::Relaxed)
+        }
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -105,6 +115,7 @@ pub fn attach(pad: &gst::Pad, control: Arc<Control>, profile: Profile) {
             } else {
                 limit.min(profile.quiet_fps())
             };
+            control.active_fps.store(fps, Ordering::Relaxed);
             if stream.pacing.admit(ns, fps) {
                 gst::PadProbeReturn::Ok
             } else {

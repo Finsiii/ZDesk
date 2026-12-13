@@ -19,7 +19,9 @@ internal data class TailscaleAvailability(
     val included: Boolean,
     val configured: Boolean,
     val importing: Boolean,
-)
+) {
+    val requiresSignIn: Boolean get() = included && !configured
+}
 
 internal class InvalidTailscaleEnrollment : IOException()
 

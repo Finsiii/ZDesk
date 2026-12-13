@@ -173,7 +173,7 @@ impl Control {
             }
             Request::Revoke { id } => {
                 self.pairing.revoke(&id)?;
-                self.handoff.revoke(&id)?;
+                self.handoff.release_device(&id)?;
                 self.status()
             }
             Request::Handoff { id } => {

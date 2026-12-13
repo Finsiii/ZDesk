@@ -73,7 +73,9 @@ export ZDESK_TEST_DISPLAY="${ZDESK_TEST_DISPLAY:-:177}"
 export ZDESK_TSNET_LIBRARY="$PWD/target/tsnet/libzdesk_tsnet.so"
 source scripts/lib/isolated-x11.sh
 coordinator=
+held_client=
 cleanup() {
+    if [[ -n "$held_client" ]]; then kill "$held_client" 2>/dev/null || true; wait "$held_client" 2>/dev/null || true; fi
     if [[ -n "$fixture_host" ]]; then
         kill "$fixture_host" 2>/dev/null || true
         wait "$fixture_host" 2>/dev/null || true
@@ -109,6 +111,10 @@ for role in ("host", "client"):
     del data["state_dir"]
     (folder / role).mkdir()
     (folder / role / "tailscale.json").write_text(json.dumps(data))
+    if role == "client":
+        data["hostname"] = "zdesk-fixture-reconnect"
+        (folder / "reconnect").mkdir()
+        (folder / "reconnect" / "tailscale.json").write_text(json.dumps(data))
 PY
 target/debug/zdesk-client identity "$fixture/client.key" >"$fixture/client.cert"
 desktop=()
@@ -128,10 +134,11 @@ for _ in {1..180}; do
     sleep 0.1
 done
 : "${address:?No Tailscale listener}"
-client=(--address "$address" --identity "$fixture/client.key" --host-cert "$fixture/host.cert"
-    --tailscale-config "$fixture/client/tailscale.json")
+endpoint=(--address "$address" --identity "$fixture/client.key" --host-cert "$fixture/host.cert")
+client=("${endpoint[@]}" --tailscale-config "$fixture/client/tailscale.json")
 check_metrics() {
-    timeout 40 target/debug/zdesk-client workspace "${client[@]}" --request '{"op":"metrics"}' \
+    timeout 40 target/debug/zdesk-client workspace "${endpoint[@]}" \
+        --tailscale-config "${1:-$fixture/client/tailscale.json}" --request '{"op":"metrics"}' \
         | python3 -c 'import json,sys; report=json.load(sys.stdin); assert report["ok"] and report["memory_total_kib"] > 0'
 }
 check_terminal() {
@@ -195,3 +202,15 @@ fi
 [[ "$(grep -c 'WebRTC session established' "$fixture/host.log")" == "$opened" ]]
 check_metrics
 printf 'Embedded Tailscale %s delivered video, input and metrics and rejected an untrusted device\n' "$path"
+
+captures="$(grep -c 'capture running' "$fixture/host.log")"
+timeout 35 target/debug/zdesk-client test "${client[@]}" --frames 1 --hold-input >"$fixture/held.log" 2>&1 &
+held_client=$!
+for _ in {1..160}; do
+    if (( $(grep -c 'capture running' "$fixture/host.log") > captures )); then break; fi
+    kill -0 "$held_client"
+    sleep .1
+done
+(( $(grep -c 'capture running' "$fixture/host.log") > captures ))
+check_metrics "$fixture/reconnect/tailscale.json"
+printf 'Embedded Tailscale %s replaced a held desktop session with workspace access for the same device\n' "$path"

@@ -450,7 +450,8 @@ async fn run() -> Result<()> {
                     file_root,
                     clipboard_display: x11_display,
                     audio_source,
-                    handoff: None,
+                    handoff: Arc::new(handoff::Handoff::default()),
+                    offer_handoff: false,
                     media: media::Settings {
                         format,
                         bitrate,
@@ -522,33 +523,32 @@ struct Sessions {
     clipboard_display: Option<String>,
     audio_source: Option<audio::Source>,
     media: media::Settings,
-    handoff: Option<Arc<handoff::Handoff>>,
+    handoff: Arc<handoff::Handoff>,
+    offer_handoff: bool,
 }
 
 impl Sessions {
-    fn desktop_candidate<S>(
+    fn prepare_admission<S>(
         &self,
         tls: &tokio_rustls::server::TlsStream<S>,
         grant: SessionGrant,
     ) -> Result<Option<handoff::Waiting<'_>>> {
-        if !matches!(grant, SessionGrant::Desktop { .. }) {
-            return Ok(None);
-        }
-        let Some(handoff) = &self.handoff else {
-            return Ok(None);
-        };
-        handoff.queue(peer_id(tls)?).map(Some)
+        let device = peer_id(tls)?;
+        let waiting = (self.offer_handoff && matches!(grant, SessionGrant::Desktop { .. }))
+            .then(|| self.handoff.queue(device.clone()))
+            .transpose()?;
+        self.handoff.release_device(&device)?;
+        Ok(waiting)
     }
 
     fn activate<'a, S>(
         &'a self,
         tls: &tokio_rustls::server::TlsStream<S>,
         waiting: Option<handoff::Waiting<'a>>,
-    ) -> Result<Option<handoff::Active<'a>>> {
-        match (waiting, &self.handoff) {
-            (Some(waiting), _) => waiting.activate().map(Some),
-            (None, Some(handoff)) => handoff.activate(peer_id(tls)?).map(Some),
-            (None, None) => Ok(None),
+    ) -> Result<handoff::Active<'a>> {
+        match waiting {
+            Some(waiting) => waiting.activate(),
+            None => self.handoff.activate(peer_id(tls)?),
         }
     }
 }
@@ -605,7 +605,7 @@ async fn serve(
     let managed_dashboard = invite
         .as_ref()
         .is_some_and(|invite| invite.dashboard_socket.is_some());
-    sessions.handoff = managed_dashboard.then(|| Arc::new(handoff::Handoff::default()));
+    sessions.offer_handoff = managed_dashboard;
     let tailnet_account = tailnet.as_ref().map(|(path, _)| {
         path.parent()
             .and_then(|parent| parent.file_name())
@@ -681,10 +681,7 @@ async fn serve(
                 tailnet_account,
                 pairs.clone(),
                 session.clone(),
-                sessions
-                    .handoff
-                    .clone()
-                    .context("Missing dashboard handoff control")?,
+                sessions.handoff.clone(),
             )?
             .with_desktop(sessions.backend.as_ref())
             .await;
@@ -763,10 +760,10 @@ async fn serve(
                             return Ok(());
                         }
                     };
-                    let wait = match sessions.desktop_candidate(&tls, previous_grant) {
+                    let wait = match sessions.prepare_admission(&tls, previous_grant) {
                         Ok(wait) => wait,
                         Err(error) => {
-                            tracing::debug!(%error, "desktop admission rejected");
+                            tracing::debug!(%error, "session admission rejected");
                             return Ok(());
                         }
                     };
@@ -1003,7 +1000,7 @@ async fn stream(
                         encoder: status.encoder.into(),
                         profile: settings.profile.as_str().into(),
                         startup_ms: status.startup_ms,
-                        fps_limit: status.budget.fps,
+                        fps_limit: capture.pacing.active_fps(settings.profile),
                         target_kbps: status.budget.bitrate,
                         frames,
                         skipped_frames: capture.pacing.skipped(),
